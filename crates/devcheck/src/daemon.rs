@@ -108,7 +108,7 @@ fn notify(title: &str, body: &str) {
             "-a",
             "Chequeo de dispositivos",
             "-i",
-            "audio-card",
+            "devcheck",
             title,
             body,
         ])

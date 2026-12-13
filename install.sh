@@ -31,6 +31,18 @@ for f in fel-ad devcheck; do
   sed "s|@BINDIR@|$BINDIR|g" "packaging/$f.desktop" > "$APPDIR/$f.desktop"
 done
 sed "s|@BINDIR@|$BINDIR|g" packaging/devcheck.service > "$UNITDIR/devcheck.service"
+
+echo "→ Instalando íconos"
+ICONDIR="$HOME/.local/share/icons/hicolor"
+for f in fel-ad devcheck; do
+  install -Dm644 "assets/icons/$f.svg" "$ICONDIR/scalable/apps/$f.svg"
+  for d in assets/icons/png/*/; do
+    size=$(basename "$d")
+    install -Dm644 "$d$f.png" "$ICONDIR/$size/apps/$f.png"
+  done
+done
+touch "$ICONDIR"
+gtk-update-icon-cache -q -t "$ICONDIR" 2>/dev/null || true
 systemctl --user daemon-reload
 
 if [[ $DAEMON == 1 ]]; then

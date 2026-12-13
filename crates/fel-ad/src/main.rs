@@ -125,6 +125,10 @@ fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Felpil Admin")
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icons/png/256x256/fel-ad.png"))
+                    .unwrap_or_default(),
+            )
             .with_app_id("fel-ad")
             .with_inner_size([640.0, 780.0])
             .with_min_inner_size([380.0, 420.0]),

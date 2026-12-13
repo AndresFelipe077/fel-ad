@@ -1,3 +1,9 @@
+<p align="center">
+  <img src="assets/icons/png/128x128/fel-ad.png" width="96" alt="Ícono de Felpil Admin">
+  &nbsp;&nbsp;
+  <img src="assets/icons/png/128x128/devcheck.png" width="96" alt="Ícono de devcheck">
+</p>
+
 # fel-ad · Felpil Admin
 
 Panel de control para Linux escrito en Rust: **enciende y apaga servicios y contenedores Docker, libera espacio y revisa el estado del sistema** desde una sola ventana. Incluye **devcheck**, que prueba automáticamente cada micrófono, altavoz o cámara que conectes.
@@ -137,6 +143,7 @@ fel-ad/
 │           ├── audio.rs     PipeWire vía pactl, ganancia ALSA, medidor, tono
 │           ├── video.rs     V4L2: formatos, captura, fps, brillo
 │           └── ui.rs        ventana de resultados
+├── assets/icons/        íconos: .svg + PNG en varios tamaños (render.py los regenera)
 ├── packaging/           .desktop y servicio systemd (plantillas)
 ├── install.sh
 └── uninstall.sh
@@ -152,6 +159,14 @@ fel-ad/
 ```bash
 cargo build --release
 ./target/release/fel-ad --scan
+```
+
+### Íconos
+
+Los diseños están en `assets/icons/*.svg`. Si los cambias, regenera los PNG (necesita Python con Pillow):
+
+```bash
+python3 assets/icons/render.py
 ```
 
 ### Añadir un servicio
