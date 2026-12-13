@@ -1,0 +1,10 @@
+[package]
+name = "fel-ad"
+description = "Felpil Admin: panel de control para Linux (limpieza, servicios, Docker)"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+
+[dependencies]
+eframe.workspace = true
+serde_json.workspace = true

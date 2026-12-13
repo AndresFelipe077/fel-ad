@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Felpil Admin
+GenericName=Panel de control del sistema
+Comment=Servicios, Docker, limpieza y estado del sistema
+Exec=@BINDIR@/fel-ad
+Icon=preferences-system
+Terminal=false
+Categories=System;Utility;
+Keywords=limpiar;cache;caché;basura;optimizar;docker;servicios;contenedores;rendimiento;whisper;
+StartupWMClass=fel-ad

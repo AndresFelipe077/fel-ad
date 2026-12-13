@@ -1,0 +1,14 @@
+[package]
+name = "devcheck"
+description = "Prueba automática de micrófonos, altavoces y cámaras al conectarlos"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+
+[dependencies]
+eframe.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+jpeg-decoder = { version = "0.3.2", default-features = false }
+udev = "0.9.3"
+v4l = "0.14.0"

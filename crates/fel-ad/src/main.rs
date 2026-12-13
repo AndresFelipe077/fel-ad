@@ -1,0 +1,1426 @@
+//! Felpil Admin (fel-ad) — panel de control: servicios, Docker, limpieza y estado.
+//! Nada se borra ni se apaga sin que lo pidas.
+
+mod clean;
+mod docker;
+mod services;
+mod sys;
+
+use eframe::egui::{
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, RichText, Sense,
+    Stroke, Vec2,
+};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use sys::fmt_bytes;
+
+// ───────────────────────── Paleta (macOS oscuro) ─────────────────────────
+const BG: Color32 = Color32::from_rgb(0x1c, 0x1c, 0x1e);
+const CARD: Color32 = Color32::from_rgb(0x2c, 0x2c, 0x2e);
+const CARD2: Color32 = Color32::from_rgb(0x3a, 0x3a, 0x3c);
+const TEXT: Color32 = Color32::from_rgb(0xf5, 0xf5, 0xf7);
+const DIM: Color32 = Color32::from_rgb(0x98, 0x98, 0x9d);
+const GREEN: Color32 = Color32::from_rgb(0x30, 0xd1, 0x58);
+const YELLOW: Color32 = Color32::from_rgb(0xff, 0xd6, 0x0a);
+const ORANGE: Color32 = Color32::from_rgb(0xff, 0x9f, 0x0a);
+const RED: Color32 = Color32::from_rgb(0xff, 0x45, 0x3a);
+const BLUE: Color32 = Color32::from_rgb(0x0a, 0x84, 0xff);
+const PURPLE: Color32 = Color32::from_rgb(0xbf, 0x5a, 0xf2);
+
+const REFRESH: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Inicio,
+    Servicios,
+    Docker,
+    Limpieza,
+}
+
+#[derive(Clone, PartialEq)]
+enum Job {
+    Idle,
+    Working,
+    Done(u64),
+    Failed(String),
+}
+
+struct CleanRow {
+    def: clean::Def,
+    size: Option<u64>,
+    selected: bool,
+    blocked: Option<&'static str>,
+    job: Job,
+}
+
+struct SvcRow {
+    def: services::Def,
+    st: Option<services::State>,
+    busy: bool,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+struct DockerState {
+    installed: bool,
+    active: bool,
+    loaded: bool,
+    groups: Vec<docker::Group>,
+    busy: HashSet<String>, // ids de contenedor o claves de grupo / "*"
+    error: Option<String>,
+}
+
+struct Model {
+    cleans: Vec<CleanRow>,
+    svcs: Vec<SvcRow>,
+    mem: sys::Mem,
+    disks: Vec<sys::Disk>,
+    boot: Option<(f32, f32)>,
+    power: Option<String>,
+    cleaning: bool,
+    last_freed: Option<u64>,
+    docker: DockerState,
+    nopass: bool,
+    toast: Option<(String, Color32, Instant)>,
+}
+
+type Shared = Arc<Mutex<Model>>;
+
+/// Todo lo que la interfaz puede pedir.
+enum Act {
+    SvcRun(usize, bool),
+    SvcBoot(usize, bool),
+    Containers {
+        key: String,
+        ids: Vec<String>,
+        on: bool,
+        label: String,
+    },
+    Power(&'static str),
+    NoPass(bool),
+    DevCheck,
+    Clean,
+    Rescan,
+}
+
+struct App {
+    m: Shared,
+    tab: Tab,
+    confirm: bool,
+    expanded: HashSet<String>,
+}
+
+fn main() -> eframe::Result {
+    if std::env::args().any(|a| a == "--scan") {
+        scan_cli();
+        return Ok(());
+    }
+    if std::env::args().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "fel-ad            abre Felpil Admin\nfel-ad --scan     resumen de solo lectura en la terminal"
+        );
+        return Ok(());
+    }
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Felpil Admin")
+            .with_app_id("fel-ad")
+            .with_inner_size([640.0, 780.0])
+            .with_min_inner_size([380.0, 420.0]),
+        ..Default::default()
+    };
+    eframe::run_native("fel-ad", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+// ───────────────────────── Estilo y piezas visuales ─────────────────────────
+
+fn load_fonts(ctx: &egui::Context) {
+    let home = sys::home().to_string_lossy().into_owned();
+    let try_load = |paths: &[String]| paths.iter().find_map(|p| std::fs::read(p).ok());
+    let reg = try_load(&[
+        format!("{home}/.local/share/fonts/macos/SF-Pro-Text-Regular.otf"),
+        "/usr/share/fonts/opentype/inter/Inter-Regular.otf".into(),
+        "/usr/share/fonts/truetype/inter/Inter-Regular.ttf".into(),
+    ]);
+    let bold = try_load(&[
+        format!("{home}/.local/share/fonts/macos/SF-Pro-Display-Semibold.otf"),
+        format!("{home}/.local/share/fonts/macos/SF-Pro-Text-Semibold.otf"),
+        "/usr/share/fonts/opentype/inter/Inter-SemiBold.otf".into(),
+        "/usr/share/fonts/truetype/inter/Inter-SemiBold.ttf".into(),
+    ]);
+    let mut fonts = FontDefinitions::default();
+    let fallbacks = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(r) = reg {
+        fonts
+            .font_data
+            .insert("ui".into(), Arc::new(FontData::from_owned(r)));
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "ui".into());
+    }
+    let mut bold_fam = fallbacks;
+    if let Some(b) = bold {
+        fonts
+            .font_data
+            .insert("ui-bold".into(), Arc::new(FontData::from_owned(b)));
+        bold_fam.insert(0, "ui-bold".into());
+    }
+    fonts
+        .families
+        .insert(FontFamily::Name("bold".into()), bold_fam);
+    ctx.set_fonts(fonts);
+}
+
+fn bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("bold".into()))
+}
+
+fn style(ctx: &egui::Context) {
+    ctx.set_visuals(egui::Visuals::dark());
+    ctx.all_styles_mut(|s| {
+        let v = &mut s.visuals;
+        v.panel_fill = BG;
+        v.window_fill = BG;
+        v.override_text_color = Some(TEXT);
+        v.selection.bg_fill = BLUE;
+        for w in [
+            &mut v.widgets.inactive,
+            &mut v.widgets.hovered,
+            &mut v.widgets.active,
+        ] {
+            w.corner_radius = CornerRadius::same(8);
+            w.bg_stroke = Stroke::NONE;
+        }
+        v.widgets.inactive.weak_bg_fill = CARD2;
+        v.widgets.inactive.bg_fill = CARD2;
+        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x48, 0x48, 0x4a);
+        v.widgets.hovered.bg_fill = Color32::from_rgb(0x48, 0x48, 0x4a);
+        s.spacing.button_padding = Vec2::new(12.0, 6.0);
+        s.spacing.item_spacing = Vec2::new(8.0, 8.0);
+        s.text_styles
+            .insert(egui::TextStyle::Body, FontId::proportional(13.5));
+        s.text_styles
+            .insert(egui::TextStyle::Button, FontId::proportional(13.0));
+        s.text_styles
+            .insert(egui::TextStyle::Small, FontId::proportional(11.5));
+    });
+}
+
+fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let r = egui::Frame::new()
+        .fill(CARD)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(14.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner;
+    ui.add_space(8.0);
+    r
+}
+
+fn spinner(ui: &mut egui::Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let t = ui.input(|i| i.time) as f32;
+    for k in 0..8 {
+        let a = t * 6.0 + k as f32 * std::f32::consts::TAU / 8.0;
+        let alpha = ((k as f32 + 1.0) / 8.0 * 255.0) as u8;
+        ui.painter().circle_filled(
+            rect.center() + Vec2::angled(a) * size * 0.38,
+            size * 0.08,
+            Color32::from_rgba_unmultiplied(0x0a, 0x84, 0xff, alpha),
+        );
+    }
+    ui.ctx().request_repaint();
+}
+
+fn bar(ui: &mut egui::Ui, segs: &[(f32, Color32)]) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 10.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(5), CARD2);
+    let mut x = rect.left();
+    for (f, col) in segs {
+        let wseg = rect.width() * f.clamp(0.0, 1.0);
+        if wseg < 0.5 {
+            continue;
+        }
+        let r =
+            egui::Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(wseg, rect.height()));
+        p.rect_filled(r, CornerRadius::same(5), *col);
+        x += wseg;
+    }
+}
+
+fn pill(ui: &mut egui::Ui, text: &str, col: Color32) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), FontId::proportional(11.0), col);
+    let size = galley.size() + Vec2::new(14.0, 6.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(255), col.gamma_multiply(0.18));
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, col);
+}
+
+fn dot(ui: &mut egui::Ui, col: Color32) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 16.0), Sense::hover());
+    ui.painter().circle_filled(r.center(), 4.0, col);
+}
+
+/// Interruptor estilo macOS. Devuelve true si se pulsó.
+fn switch(ui: &mut egui::Ui, on: bool, small: bool) -> bool {
+    let size = if small {
+        Vec2::new(32.0, 18.0)
+    } else {
+        Vec2::new(40.0, 23.0)
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let t = ui.ctx().animate_bool_responsive(resp.id, on);
+    let bg = if on {
+        GREEN
+    } else {
+        Color32::from_rgb(0x48, 0x48, 0x4a)
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(255), bg);
+    let r = rect.height() / 2.0 - 2.0;
+    let x = egui::lerp(rect.left() + r + 2.0..=rect.right() - r - 2.0, t);
+    ui.painter()
+        .circle_filled(egui::pos2(x, rect.center().y), r, Color32::WHITE);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+fn title(ui: &mut egui::Ui, text: &str, size: f32) {
+    ui.add(egui::Label::new(RichText::new(text).font(bold(size))).truncate());
+}
+
+fn desc(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).color(DIM).size(12.0));
+}
+
+fn primary(text: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.to_string()).color(Color32::WHITE)).fill(BLUE)
+}
+
+// ───────────────────────── Lógica ─────────────────────────
+
+impl App {
+    fn new(cc: &eframe::CreationContext) -> Self {
+        load_fonts(&cc.egui_ctx);
+        style(&cc.egui_ctx);
+        let m = Model {
+            cleans: clean::defs()
+                .into_iter()
+                .map(|d| CleanRow {
+                    selected: d.default_on,
+                    def: d,
+                    size: None,
+                    blocked: None,
+                    job: Job::Idle,
+                })
+                .collect(),
+            svcs: services::defs()
+                .into_iter()
+                .map(|d| SvcRow {
+                    def: d,
+                    st: None,
+                    busy: false,
+                    error: None,
+                })
+                .collect(),
+            mem: sys::meminfo(),
+            disks: sys::disks(),
+            boot: None,
+            power: None,
+            cleaning: false,
+            last_freed: None,
+            docker: DockerState {
+                installed: docker::installed(),
+                ..Default::default()
+            },
+            nopass: services::nopass_installed(),
+            toast: None,
+        };
+        let app = App {
+            m: Arc::new(Mutex::new(m)),
+            tab: Tab::Inicio,
+            confirm: false,
+            expanded: HashSet::new(),
+        };
+        app.scan_all(&cc.egui_ctx);
+        // Hilo de refresco: servicios, Docker y memoria cada pocos segundos.
+        let (m, ctx) = (app.m.clone(), cc.egui_ctx.clone());
+        std::thread::spawn(move || {
+            let b = sys::boot_time();
+            let p = services::power_profile();
+            {
+                let mut g = m.lock().unwrap();
+                g.boot = b;
+                g.power = p;
+            }
+            loop {
+                refresh(&m);
+                ctx.request_repaint();
+                std::thread::sleep(REFRESH);
+            }
+        });
+        app
+    }
+
+    fn scan_all(&self, ctx: &egui::Context) {
+        let n = self.m.lock().unwrap().cleans.len();
+        for i in 0..n {
+            let (m, ctx) = (self.m.clone(), ctx.clone());
+            let def = {
+                let mut g = m.lock().unwrap();
+                g.cleans[i].size = None;
+                g.cleans[i].def.clone()
+            };
+            std::thread::spawn(move || {
+                let size = clean::measure(&def.kind);
+                let blocked = def
+                    .needs_closed
+                    .and_then(|(p, msg)| sys::proc_running(p).then_some(msg));
+                let mut g = m.lock().unwrap();
+                let row = &mut g.cleans[i];
+                row.size = Some(size);
+                row.blocked = blocked;
+                if blocked.is_some() || size < 1_000_000 {
+                    row.selected = false;
+                }
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    fn act(&mut self, ctx: &egui::Context, a: Act) {
+        let (m, ctx2) = (self.m.clone(), ctx.clone());
+        match a {
+            Act::SvcRun(i, on) | Act::SvcBoot(i, on) => {
+                let run = matches!(a, Act::SvcRun(..));
+                let def = {
+                    let mut g = m.lock().unwrap();
+                    g.svcs[i].busy = true;
+                    g.svcs[i].error = None;
+                    g.svcs[i].def.clone()
+                };
+                std::thread::spawn(move || {
+                    let res = if run {
+                        services::set_running(&def, on)
+                    } else {
+                        services::set_boot(&def, on)
+                    };
+                    let msg = match (&res, run, on) {
+                        (Ok(_), true, true) => format!("{} encendido", def.name),
+                        (Ok(_), true, false) => format!("{} apagado", def.name),
+                        (Ok(_), false, _) => format!("{}: arranque actualizado", def.name),
+                        (Err(e), ..) => e.clone(),
+                    };
+                    let st = services::read(&def);
+                    let mut g = m.lock().unwrap();
+                    g.svcs[i].st = Some(st);
+                    g.svcs[i].busy = false;
+                    g.toast = Some((msg, if res.is_ok() { GREEN } else { RED }, Instant::now()));
+                    g.svcs[i].error = res.err();
+                    drop(g);
+                    refresh(&m);
+                    ctx2.request_repaint();
+                });
+            }
+            Act::Containers {
+                key,
+                ids,
+                on,
+                label,
+            } => {
+                m.lock().unwrap().docker.busy.insert(key.clone());
+                std::thread::spawn(move || {
+                    let res = if on {
+                        docker::start(&ids)
+                    } else {
+                        docker::stop(&ids)
+                    };
+                    {
+                        let mut g = m.lock().unwrap();
+                        g.docker.busy.remove(&key);
+                        let verb = if on { "encendido" } else { "apagado" };
+                        g.toast = Some(match &res {
+                            Ok(_) => (format!("{label}: {verb}"), GREEN, Instant::now()),
+                            Err(e) => (e.clone(), RED, Instant::now()),
+                        });
+                        g.docker.error = res.err();
+                    }
+                    refresh(&m);
+                    ctx2.request_repaint();
+                });
+            }
+            Act::Power(p) => {
+                std::thread::spawn(move || {
+                    let res = services::set_power_profile(p);
+                    let np = services::power_profile();
+                    let mut g = m.lock().unwrap();
+                    g.power = np;
+                    if let Err(e) = res {
+                        g.toast = Some((e, RED, Instant::now()));
+                    }
+                    ctx2.request_repaint();
+                });
+            }
+            Act::NoPass(on) => {
+                std::thread::spawn(move || {
+                    let res = if on {
+                        services::install_nopass()
+                    } else {
+                        services::remove_nopass()
+                    };
+                    let mut g = m.lock().unwrap();
+                    g.nopass = services::nopass_installed();
+                    g.toast = Some(match res {
+                        Ok(_) if on => (
+                            "Listo: encender/apagar ya no pide contraseña".into(),
+                            GREEN,
+                            Instant::now(),
+                        ),
+                        Ok(_) => (
+                            "Se volverá a pedir contraseña".into(),
+                            GREEN,
+                            Instant::now(),
+                        ),
+                        Err(e) => (e, RED, Instant::now()),
+                    });
+                    ctx2.request_repaint();
+                });
+            }
+            Act::DevCheck => {
+                let bin = [
+                    "devcheck",
+                    &format!("{}/.local/bin/devcheck", sys::home().display()),
+                ]
+                .into_iter()
+                .find(|b| sys::has(b) || std::path::Path::new(b).exists())
+                .map(str::to_string);
+                let msg = match bin.map(|b| std::process::Command::new(b).spawn()) {
+                    Some(Ok(mut c)) => {
+                        std::thread::spawn(move || c.wait());
+                        ("Abriendo la prueba de audio y cámara…".to_string(), GREEN)
+                    }
+                    _ => (
+                        "devcheck no está instalado (ver README)".to_string(),
+                        ORANGE,
+                    ),
+                };
+                m.lock().unwrap().toast = Some((msg.0, msg.1, Instant::now()));
+            }
+            Act::Clean => self.run_clean(ctx),
+            Act::Rescan => {
+                m.lock().unwrap().last_freed = None;
+                self.scan_all(ctx);
+            }
+        }
+    }
+
+    fn run_clean(&self, ctx: &egui::Context) {
+        let (m, ctx) = (self.m.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let jobs: Vec<(usize, clean::Def, u64)> = {
+                let mut g = m.lock().unwrap();
+                g.cleaning = true;
+                g.last_freed = None;
+                g.cleans
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(_, r)| r.selected && r.blocked.is_none())
+                    .map(|(i, r)| {
+                        r.job = Job::Working;
+                        (i, r.def.clone(), r.size.unwrap_or(0))
+                    })
+                    .collect()
+            };
+            ctx.request_repaint();
+            let used = || sys::disks().iter().map(|d| d.used).sum::<u64>();
+            let before_all = used();
+            // Todo lo de administrador junto: una sola contraseña.
+            let root: Vec<&str> = jobs
+                .iter()
+                .filter_map(|(_, d, _)| clean::root_cmd(&d.kind))
+                .collect();
+            let root_res = if root.is_empty() {
+                Ok(())
+            } else {
+                sys::as_root(&root.join(" ; "))
+            };
+            for (i, def, before) in jobs {
+                let res = if clean::root_cmd(&def.kind).is_some() {
+                    root_res.clone()
+                } else {
+                    clean::clean_user(&def.kind)
+                };
+                let after = clean::measure(&def.kind);
+                let mut g = m.lock().unwrap();
+                let row = &mut g.cleans[i];
+                row.size = Some(after);
+                row.selected = false;
+                row.job = match res {
+                    Ok(()) => Job::Done(before.saturating_sub(after)),
+                    Err(e) => Job::Failed(e),
+                };
+                drop(g);
+                ctx.request_repaint();
+            }
+            let freed = before_all.saturating_sub(used());
+            let mut g = m.lock().unwrap();
+            g.cleaning = false;
+            g.last_freed = Some(freed);
+            g.disks = sys::disks();
+            g.toast = Some((
+                format!("{} liberados", fmt_bytes(freed)),
+                GREEN,
+                Instant::now(),
+            ));
+            ctx.request_repaint();
+        });
+    }
+}
+
+/// Lee el estado real (fuera del lock, que solo se toma para escribir).
+fn refresh(m: &Shared) {
+    let defs: Vec<services::Def> = m
+        .lock()
+        .unwrap()
+        .svcs
+        .iter()
+        .map(|s| s.def.clone())
+        .collect();
+    let states: Vec<services::State> = defs.iter().map(services::read).collect();
+    let installed = m.lock().unwrap().docker.installed;
+    let active = installed && docker::daemon_active();
+    let groups = if active { docker::groups() } else { vec![] };
+    let mem = sys::meminfo();
+    let mut g = m.lock().unwrap();
+    for (row, st) in g.svcs.iter_mut().zip(states) {
+        if !row.busy {
+            row.st = Some(st);
+        }
+    }
+    g.docker.active = active;
+    g.docker.groups = groups;
+    g.docker.loaded = true;
+    g.mem = mem;
+}
+
+// ───────────────────────── Vistas ─────────────────────────
+
+impl eframe::App for App {
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = root.ctx().clone();
+        let mut acts: Vec<Act> = vec![];
+        egui::Frame::new()
+            .fill(BG)
+            .inner_margin(16.0)
+            .show(root, |ui| {
+                ui.set_min_size(ui.available_size());
+                // Cabecera
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Felpil Admin").font(bold(22.0)));
+                    ui.label(RichText::new("fel-ad").color(DIM).size(12.0));
+                });
+                ui.add_space(8.0);
+                self.tabs(ui);
+                ui.add_space(10.0);
+                match self.tab {
+                    Tab::Inicio => self.view_home(ui, &mut acts),
+                    Tab::Servicios => self.view_services(ui, &mut acts),
+                    Tab::Docker => self.view_docker(ui, &mut acts),
+                    Tab::Limpieza => self.view_clean(ui, &mut acts),
+                }
+            });
+        self.toast(&ctx);
+        for a in acts {
+            self.act(&ctx, a);
+        }
+    }
+}
+
+impl App {
+    fn tabs(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::new()
+            .fill(CARD)
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(3.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let tabs = [
+                        (Tab::Inicio, "Inicio"),
+                        (Tab::Servicios, "Servicios"),
+                        (Tab::Docker, "Docker"),
+                        (Tab::Limpieza, "Limpieza"),
+                    ];
+                    let w = (ui.available_width() - 2.0 * (tabs.len() as f32 - 1.0))
+                        / tabs.len() as f32;
+                    for (t, name) in tabs {
+                        let sel = self.tab == t;
+                        let b = egui::Button::new(RichText::new(name).color(if sel {
+                            TEXT
+                        } else {
+                            DIM
+                        }))
+                        .fill(if sel { CARD2 } else { Color32::TRANSPARENT })
+                        .min_size(Vec2::new(w, 28.0));
+                        if ui.add(b).clicked() {
+                            self.tab = t;
+                        }
+                    }
+                });
+            });
+    }
+
+    fn toast(&self, ctx: &egui::Context) {
+        let t = self.m.lock().unwrap().toast.clone();
+        let Some((msg, col, at)) = t else { return };
+        let age = at.elapsed().as_secs_f32();
+        if age > 3.5 {
+            self.m.lock().unwrap().toast = None;
+            return;
+        }
+        let alpha = ((3.5 - age) / 0.4).clamp(0.0, 1.0);
+        egui::Area::new(egui::Id::unique("fel-ad-toast"))
+            .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -18.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(0x3a, 0x3a, 0x3c).gamma_multiply(alpha))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(14, 9))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            dot(ui, col.gamma_multiply(alpha));
+                            ui.label(RichText::new(msg).color(TEXT.gamma_multiply(alpha)));
+                        });
+                    });
+            });
+        ctx.request_repaint();
+    }
+
+    // ── Inicio ──
+    fn view_home(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+        let mut go = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let g = self.m.lock().unwrap();
+            // Acciones rápidas: encender/apagar lo que corre en segundo plano.
+            card(ui, |ui| {
+                title(ui, "Acciones rápidas", 15.0);
+                desc(ui, "Enciende o apaga lo que corre en segundo plano.");
+                ui.add_space(2.0);
+                let chip_w = 178.0f32.min(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                    for (i, s) in g.svcs.iter().enumerate() {
+                        let Some(st) = &s.st else { continue };
+                        if !st.present || matches!(s.def.ctl, services::Ctl::WaitOnline) {
+                            continue;
+                        }
+                        let name = s.def.name.split(" (").next().unwrap_or(s.def.name);
+                        chip(ui, chip_w, name, st.active, s.busy, |on| acts.push(Act::SvcRun(i, on)));
+                    }
+                    if g.docker.active {
+                        let all: Vec<docker::Container> = g.docker.groups.iter().flat_map(|g| g.items.clone()).collect();
+                        let any = all.iter().any(|c| c.running);
+                        let busy = g.docker.busy.contains("*");
+                        chip(ui, chip_w, "Contenedores", any, busy, |on| {
+                            let ids = all.iter().filter(|c| c.running != on).map(|c| c.id.clone()).collect();
+                            acts.push(Act::Containers { key: "*".into(), ids, on, label: "Contenedores".into() });
+                        });
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("🎙  Probar audio y cámara").clicked() {
+                        acts.push(Act::DevCheck);
+                    }
+                    if ui.button("🧹  Liberar espacio").clicked() {
+                        go = Some(Tab::Limpieza);
+                    }
+                    if ui.button("🐳  Contenedores").clicked() {
+                        go = Some(Tab::Docker);
+                    }
+                });
+            });
+
+            // Memoria
+            card(ui, |ui| {
+                let mem = &g.mem;
+                let used = mem.total.saturating_sub(mem.available);
+                let cache = mem.cached.min(mem.available);
+                egui::Sides::new().shrink_left().truncate().show(
+                    ui,
+                    |ui| title(ui, "Memoria", 15.0),
+                    |ui| {
+                        ui.label(RichText::new(format!("{} libres de {}", fmt_bytes(mem.available), fmt_bytes(mem.total))).color(DIM));
+                    },
+                );
+                let t = mem.total.max(1) as f32;
+                bar(ui, &[(used as f32 / t, BLUE), (cache as f32 / t, PURPLE.gamma_multiply(0.6))]);
+                ui.horizontal_wrapped(|ui| {
+                    dot(ui, BLUE);
+                    ui.label(RichText::new(format!("En uso {}", fmt_bytes(used))).color(DIM).size(12.0));
+                    dot(ui, PURPLE.gamma_multiply(0.6));
+                    ui.label(RichText::new(format!("Caché {}", fmt_bytes(cache))).color(DIM).size(12.0));
+                    if mem.swap_used > 50_000_000 {
+                        dot(ui, ORANGE);
+                        ui.label(RichText::new(format!("Swap {}", fmt_bytes(mem.swap_used))).color(DIM).size(12.0));
+                    }
+                });
+                desc(ui, "La caché acelera el sistema y Linux la libera sola cuando hace falta: aquí no se vacía a propósito.");
+            });
+
+            // Disco
+            card(ui, |ui| {
+                title(ui, "Disco", 15.0);
+                for d in &g.disks {
+                    let f = d.used as f32 / d.total.max(1) as f32;
+                    egui::Sides::new().shrink_left().truncate().show(
+                        ui,
+                        |ui| {
+                            ui.label(RichText::new(if d.mount == "/" { "Sistema (/)" } else { &d.mount }).size(12.5));
+                        },
+                        |ui| {
+                            ui.label(RichText::new(format!("{} de {}", fmt_bytes(d.used), fmt_bytes(d.total))).color(DIM).size(12.5));
+                        },
+                    );
+                    bar(ui, &[(f, if f > 0.9 { RED } else if f > 0.75 { ORANGE } else { GREEN })]);
+                }
+            });
+
+            // Diagnóstico
+            card(ui, |ui| {
+                title(ui, "Lo que puedes mejorar", 15.0);
+                let scanning = g.cleans.iter().any(|r| r.size.is_none());
+                let reclaim: u64 = g.cleans.iter().filter_map(|r| r.size).sum();
+                let bg_mem: u64 = g.svcs.iter().filter_map(|s| s.st.as_ref()).filter(|s| s.active).map(|s| s.mem).sum();
+                ui.horizontal_wrapped(|ui| {
+                    if scanning {
+                        spinner(ui, 16.0);
+                        ui.label("Midiendo lo que se puede limpiar…");
+                    } else {
+                        dot(ui, if reclaim > 5_000_000_000 { ORANGE } else { GREEN });
+                        ui.label(format!("Puedes liberar hasta {} de disco", fmt_bytes(reclaim)));
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    dot(ui, if bg_mem > 2_000_000_000 { ORANGE } else { GREEN });
+                    ui.label(format!("Segundo plano: {} de RAM", fmt_bytes(bg_mem)));
+                });
+                if let Some((total, user)) = g.boot {
+                    ui.horizontal_wrapped(|ui| {
+                        dot(ui, if user > 10.0 { ORANGE } else { GREEN });
+                        ui.label(format!("Arranque: {total:.0} s ({user:.0} s tras desbloquear el disco)"));
+                    });
+                }
+            });
+        });
+        if let Some(t) = go {
+            self.tab = t;
+        }
+    }
+
+    // ── Servicios ──
+    fn view_services(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let g = self.m.lock().unwrap();
+            if let Some(p) = &g.power {
+                card(ui, |ui| {
+                    title(ui, "Perfil de energía", 14.5);
+                    desc(ui, "Rendimiento sube la frecuencia de la CPU: más rápido, más calor y consumo.");
+                    ui.horizontal_wrapped(|ui| {
+                        for (id, name) in [("battery", "Ahorro"), ("balanced", "Equilibrado"), ("performance", "Rendimiento")] {
+                            let sel = p == id;
+                            let b = egui::Button::new(RichText::new(name).color(if sel { Color32::WHITE } else { TEXT }))
+                                .fill(if sel { BLUE } else { CARD2 });
+                            if ui.add(b).clicked() && !sel {
+                                acts.push(Act::Power(id));
+                            }
+                        }
+                    });
+                });
+            }
+
+            for (i, s) in g.svcs.iter().enumerate() {
+                let Some(st) = &s.st else {
+                    card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            spinner(ui, 16.0);
+                            ui.label(RichText::new(s.def.name).color(DIM));
+                        });
+                    });
+                    continue;
+                };
+                if !st.present {
+                    continue;
+                }
+                let wait = matches!(s.def.ctl, services::Ctl::WaitOnline);
+                card(ui, |ui| {
+                    // Fila 1: nombre ← → interruptor principal (nunca se corta)
+                    egui::Sides::new().shrink_left().truncate().show(
+                        ui,
+                        |ui| title(ui, s.def.name, 14.5),
+                        |ui| {
+                            if s.busy {
+                                spinner(ui, 20.0);
+                            } else {
+                                let on = if wait { st.at_boot } else { st.active };
+                                if switch(ui, on, false) {
+                                    acts.push(if wait { Act::SvcBoot(i, !on) } else { Act::SvcRun(i, !on) });
+                                }
+                                ui.label(RichText::new(if on { "Encendido" } else { "Apagado" }).color(DIM).size(12.0));
+                            }
+                        },
+                    );
+                    // Fila 2: estado
+                    if !wait {
+                        ui.horizontal_wrapped(|ui| {
+                            if st.active {
+                                pill(ui, "En marcha", GREEN);
+                                if st.mem > 0 {
+                                    pill(ui, &format!("{} RAM", fmt_bytes(st.mem)), if st.mem > 500_000_000 { ORANGE } else { DIM });
+                                }
+                            } else {
+                                pill(ui, "Parado", DIM);
+                            }
+                        });
+                    }
+                    desc(ui, s.def.desc);
+                    if let Some(e) = &s.error {
+                        ui.label(RichText::new(format!("✕ {e}")).color(RED).size(12.0));
+                    }
+                    // Fila 3: arranque
+                    if !wait && !s.busy {
+                        ui.separator();
+                        egui::Sides::new().shrink_left().truncate().show(
+                            ui,
+                            |ui| {
+                                let lab = match s.def.ctl {
+                                    services::Ctl::Docker if st.at_boot => "Arranque: siempre",
+                                    services::Ctl::Docker => "Arranque: bajo demanda",
+                                    _ => "Iniciar con el sistema",
+                                };
+                                ui.label(RichText::new(lab).color(DIM).size(12.0));
+                            },
+                            |ui| {
+                                if switch(ui, st.at_boot, true) {
+                                    acts.push(Act::SvcBoot(i, !st.at_boot));
+                                }
+                            },
+                        );
+                    }
+                });
+            }
+
+            card(ui, |ui| {
+                egui::Sides::new().shrink_left().truncate().show(
+                    ui,
+                    |ui| title(ui, "Encender y apagar sin contraseña", 14.5),
+                    |ui| {
+                        if switch(ui, g.nopass, false) {
+                            acts.push(Act::NoPass(!g.nopass));
+                        }
+                    },
+                );
+                desc(
+                    ui,
+                    "Instala una regla de polkit que te deja encender/apagar SOLO los servicios de esta lista sin escribir la contraseña. Cambiar el arranque la sigue pidiendo.",
+                );
+            });
+        });
+    }
+
+    // ── Docker ──
+    fn view_docker(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+        let g = self.m.lock().unwrap();
+        let d = &g.docker;
+        if !d.installed {
+            card(ui, |ui| {
+                title(ui, "Docker no está instalado", 15.0);
+            });
+            return;
+        }
+        let engine = g
+            .svcs
+            .iter()
+            .position(|s| matches!(s.def.ctl, services::Ctl::Docker));
+        if !d.active {
+            card(ui, |ui| {
+                egui::Sides::new().shrink_left().truncate().show(
+                    ui,
+                    |ui| title(ui, "Docker está apagado", 15.0),
+                    |ui| {
+                        if let Some(i) = engine {
+                            if g.svcs[i].busy {
+                                spinner(ui, 20.0);
+                            } else if ui.add(primary("Encender Docker")).clicked() {
+                                acts.push(Act::SvcRun(i, true));
+                            }
+                        }
+                    },
+                );
+                desc(
+                    ui,
+                    "Tus contenedores no ocupan RAM ni CPU. Al encender Docker vuelven los que tengan reinicio automático.",
+                );
+            });
+            return;
+        }
+        if !d.loaded {
+            ui.horizontal(|ui| {
+                spinner(ui, 18.0);
+                ui.label("Leyendo contenedores…");
+            });
+            return;
+        }
+
+        let all: Vec<&docker::Container> = d.groups.iter().flat_map(|g| g.items.iter()).collect();
+        let running = all.iter().filter(|c| c.running).count();
+        let ram: u64 = all.iter().map(|c| c.mem).sum();
+        card(ui, |ui| {
+            egui::Sides::new().shrink_left().truncate().show(
+                ui,
+                |ui| title(ui, &format!("{running} de {} en marcha", all.len()), 15.0),
+                |ui| {
+                    if d.busy.contains("*") {
+                        spinner(ui, 20.0);
+                    } else {
+                        if ui
+                            .add_enabled(running < all.len(), egui::Button::new("Encender todos"))
+                            .clicked()
+                        {
+                            let ids = all
+                                .iter()
+                                .filter(|c| !c.running)
+                                .map(|c| c.id.clone())
+                                .collect();
+                            acts.push(Act::Containers {
+                                key: "*".into(),
+                                ids,
+                                on: true,
+                                label: "Todos".into(),
+                            });
+                        }
+                        if ui
+                            .add_enabled(running > 0, primary("Apagar todos"))
+                            .clicked()
+                        {
+                            let ids = all
+                                .iter()
+                                .filter(|c| c.running)
+                                .map(|c| c.id.clone())
+                                .collect();
+                            acts.push(Act::Containers {
+                                key: "*".into(),
+                                ids,
+                                on: false,
+                                label: "Todos".into(),
+                            });
+                        }
+                    }
+                },
+            );
+            ui.horizontal_wrapped(|ui| {
+                pill(
+                    ui,
+                    &format!("{} RAM", fmt_bytes(ram)),
+                    if ram > 2_000_000_000 { ORANGE } else { DIM },
+                );
+                pill(ui, &format!("{} grupos", d.groups.len()), DIM);
+            });
+            if let Some(e) = &d.error {
+                ui.label(RichText::new(format!("✕ {e}")).color(RED).size(12.0));
+            }
+        });
+
+        let mut toggle_expand: Option<String> = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for grp in &d.groups {
+                    let n_run = grp.running();
+                    let open = self.expanded.contains(&grp.key);
+                    let single = grp.items.len() == 1;
+                    card(ui, |ui| {
+                        egui::Sides::new().shrink_left().truncate().show(
+                            ui,
+                            |ui| {
+                                if !single {
+                                    let arrow = if open { "▾" } else { "▸" };
+                                    if ui.add(egui::Button::new(arrow).frame(false)).clicked() {
+                                        toggle_expand = Some(grp.key.clone());
+                                    }
+                                }
+                                dot(
+                                    ui,
+                                    if n_run == grp.items.len() {
+                                        GREEN
+                                    } else if n_run > 0 {
+                                        YELLOW
+                                    } else {
+                                        DIM
+                                    },
+                                );
+                                let r = ui.add(
+                                    egui::Label::new(RichText::new(&grp.title).font(bold(14.5)))
+                                        .truncate()
+                                        .sense(Sense::click()),
+                                );
+                                if r.clicked() && !single {
+                                    toggle_expand = Some(grp.key.clone());
+                                }
+                            },
+                            |ui| {
+                                if d.busy.contains(&grp.key) || d.busy.contains("*") {
+                                    spinner(ui, 20.0);
+                                } else if switch(ui, n_run > 0, false) {
+                                    let on = n_run == 0;
+                                    let ids = grp
+                                        .items
+                                        .iter()
+                                        .filter(|c| c.running != on)
+                                        .map(|c| c.id.clone())
+                                        .collect();
+                                    acts.push(Act::Containers {
+                                        key: grp.key.clone(),
+                                        ids,
+                                        on,
+                                        label: grp.title.clone(),
+                                    });
+                                }
+                            },
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            if single {
+                                pill(
+                                    ui,
+                                    if n_run == 1 { "En marcha" } else { "Parado" },
+                                    if n_run == 1 { GREEN } else { DIM },
+                                );
+                                ui.label(RichText::new(&grp.items[0].image).color(DIM).size(11.5));
+                            } else {
+                                pill(
+                                    ui,
+                                    &format!("{n_run}/{} en marcha", grp.items.len()),
+                                    if n_run > 0 { GREEN } else { DIM },
+                                );
+                            }
+                            if grp.mem() > 0 {
+                                pill(
+                                    ui,
+                                    &format!("{} RAM", fmt_bytes(grp.mem())),
+                                    if grp.mem() > 1_000_000_000 {
+                                        ORANGE
+                                    } else {
+                                        DIM
+                                    },
+                                );
+                            }
+                        });
+                        if open && !single {
+                            ui.add_space(2.0);
+                            for c in &grp.items {
+                                egui::Frame::new()
+                                    .fill(CARD2.gamma_multiply(0.55))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        egui::Sides::new().shrink_left().truncate().show(
+                                            ui,
+                                            |ui| {
+                                                dot(ui, if c.running { GREEN } else { DIM });
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&c.short).size(13.0),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&c.image)
+                                                            .color(DIM)
+                                                            .size(11.0),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                            |ui| {
+                                                if d.busy.contains(&c.id)
+                                                    || d.busy.contains(&grp.key)
+                                                    || d.busy.contains("*")
+                                                {
+                                                    spinner(ui, 16.0);
+                                                } else if switch(ui, c.running, true) {
+                                                    acts.push(Act::Containers {
+                                                        key: c.id.clone(),
+                                                        ids: vec![c.id.clone()],
+                                                        on: !c.running,
+                                                        label: c.short.clone(),
+                                                    });
+                                                }
+                                                if c.mem > 0 {
+                                                    ui.label(
+                                                        RichText::new(fmt_bytes(c.mem))
+                                                            .color(DIM)
+                                                            .size(11.5),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+                                ui.add_space(2.0);
+                            }
+                        }
+                    });
+                }
+            });
+        drop(g);
+        if let Some(k) = toggle_expand {
+            if !self.expanded.remove(&k) {
+                self.expanded.insert(k);
+            }
+        }
+    }
+
+    // ── Limpieza ──
+    fn view_clean(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+        let (total_sel, n_sel, cleaning, freed, any_root) = {
+            let g = self.m.lock().unwrap();
+            let sel: Vec<&CleanRow> = g
+                .cleans
+                .iter()
+                .filter(|r| r.selected && r.blocked.is_none())
+                .collect();
+            (
+                sel.iter().filter_map(|r| r.size).sum::<u64>(),
+                sel.len(),
+                g.cleaning,
+                g.last_freed,
+                sel.iter().any(|r| r.def.tag == clean::Tag::Root),
+            )
+        };
+
+        egui::Panel::bottom("clean-bar")
+            .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin {
+                top: 10,
+                ..Default::default()
+            }))
+            .show(ui, |ui| {
+                if self.confirm && !cleaning {
+                    card(ui, |ui| {
+                        title(
+                            ui,
+                            &format!("¿Liberar {} en {} elementos?", fmt_bytes(total_sel), n_sel),
+                            14.5,
+                        );
+                        if any_root {
+                            desc(
+                                ui,
+                                "Se te pedirá la contraseña una sola vez para lo del sistema.",
+                            );
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.add(primary("Sí, limpiar")).clicked() {
+                                self.confirm = false;
+                                acts.push(Act::Clean);
+                            }
+                            if ui.button("Cancelar").clicked() {
+                                self.confirm = false;
+                            }
+                        });
+                    });
+                } else {
+                    egui::Sides::new().shrink_left().truncate().show(
+                        ui,
+                        |ui| {
+                            if cleaning {
+                                spinner(ui, 18.0);
+                                ui.label("Limpiando…");
+                            } else if let Some(f) = freed {
+                                dot(ui, GREEN);
+                                ui.label(
+                                    RichText::new(format!("Listo: {} liberados", fmt_bytes(f)))
+                                        .font(bold(13.5)),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} seleccionados",
+                                        fmt_bytes(total_sel)
+                                    ))
+                                    .color(DIM),
+                                );
+                            }
+                        },
+                        |ui| {
+                            let enabled = n_sel > 0 && !cleaning;
+                            if ui
+                                .add_enabled(
+                                    enabled,
+                                    primary(&format!("Limpiar {}", fmt_bytes(total_sel))),
+                                )
+                                .clicked()
+                            {
+                                self.confirm = true;
+                            }
+                            if ui
+                                .add_enabled(!cleaning, egui::Button::new("↻"))
+                                .on_hover_text("Volver a medir")
+                                .clicked()
+                            {
+                                acts.push(Act::Rescan);
+                            }
+                        },
+                    );
+                }
+            });
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let mut g = self.m.lock().unwrap();
+                let busy = g.cleaning;
+                for r in g.cleans.iter_mut() {
+                    card(ui, |ui| {
+                        egui::Sides::new().shrink_left().truncate().show(
+                            ui,
+                            |ui| {
+                                let can = r.blocked.is_none()
+                                    && !busy
+                                    && r.size.map(|s| s > 0).unwrap_or(false);
+                                ui.add_enabled(can, egui::Checkbox::without_text(&mut r.selected));
+                                title(ui, r.def.name, 14.0);
+                            },
+                            |ui| match (&r.job, r.size) {
+                                (Job::Working, _) | (_, None) => spinner(ui, 16.0),
+                                (_, Some(s)) => {
+                                    ui.label(
+                                        RichText::new(fmt_bytes(s))
+                                            .font(bold(14.0))
+                                            .color(if s > 1_000_000_000 { TEXT } else { DIM }),
+                                    );
+                                }
+                            },
+                        );
+                        ui.horizontal_wrapped(|ui| match r.def.tag {
+                            clean::Tag::Safe => pill(ui, "Seguro", GREEN),
+                            clean::Tag::Redo => pill(ui, "Se vuelve a descargar", YELLOW),
+                            clean::Tag::Root => pill(ui, "Sistema · contraseña", PURPLE),
+                        });
+                        desc(ui, r.def.desc);
+                        if let Some(b) = r.blocked {
+                            ui.label(RichText::new(format!("⚠ {b}")).color(ORANGE).size(12.0));
+                        }
+                        match &r.job {
+                            Job::Done(f) => {
+                                ui.label(
+                                    RichText::new(format!("✓ {} liberados", fmt_bytes(*f)))
+                                        .color(GREEN)
+                                        .size(12.0),
+                                );
+                            }
+                            Job::Failed(e) => {
+                                ui.label(RichText::new(format!("✕ {e}")).color(RED).size(12.0));
+                            }
+                            _ => {}
+                        }
+                    });
+                }
+            });
+    }
+}
+
+/// Ficha de acción rápida: nombre + interruptor, ancho fijo para que fluya en rejilla.
+fn chip(
+    ui: &mut egui::Ui,
+    w: f32,
+    name: &str,
+    on: bool,
+    busy: bool,
+    mut on_click: impl FnMut(bool),
+) {
+    egui::Frame::new()
+        .fill(CARD2.gamma_multiply(0.6))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(w - 20.0);
+            egui::Sides::new().shrink_left().truncate().show(
+                ui,
+                |ui| {
+                    dot(ui, if on { GREEN } else { DIM });
+                    ui.add(egui::Label::new(RichText::new(name).size(13.0)).truncate());
+                },
+                |ui| {
+                    if busy {
+                        spinner(ui, 16.0);
+                    } else if switch(ui, on, true) {
+                        on_click(!on);
+                    }
+                },
+            );
+        });
+}
+
+/// Solo lectura: imprime lo que se puede limpiar y el estado de los servicios.
+fn scan_cli() {
+    println!("== Limpieza (recuperable) ==");
+    let mut total = 0;
+    for d in clean::defs() {
+        let s = clean::measure(&d.kind);
+        total += s;
+        let blocked = d
+            .needs_closed
+            .and_then(|(p, m)| sys::proc_running(p).then_some(m))
+            .unwrap_or("");
+        println!("{:>10}  {}  {}", fmt_bytes(s), d.name, blocked);
+    }
+    println!("{:>10}  TOTAL", fmt_bytes(total));
+    println!("== Servicios ==");
+    for d in services::defs() {
+        let st = services::read(&d);
+        if st.present {
+            println!(
+                "{:<30} encendido={:<5} arranque={:<5} ram={:>8}",
+                d.name,
+                st.active,
+                st.at_boot,
+                fmt_bytes(st.mem)
+            );
+        }
+    }
+    if docker::installed() && docker::daemon_active() {
+        println!("== Docker ==");
+        for g in docker::groups() {
+            println!(
+                "{:<44} {}/{} en marcha  {}",
+                g.title,
+                g.running(),
+                g.items.len(),
+                fmt_bytes(g.mem())
+            );
+        }
+    }
+    println!(
+        "energía: {:?}  arranque: {:?}",
+        services::power_profile(),
+        sys::boot_time()
+    );
+}
