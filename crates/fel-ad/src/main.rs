@@ -155,6 +155,11 @@ struct App {
 
 fn main() -> eframe::Result {
     if std::env::args().any(|a| a == "--scan") {
+        // Que `fel-ad --scan | head` termine en silencio en vez de fallar con «Broken pipe».
+        // SAFETY: se restaura la acción por defecto de una señal antes de crear hilos.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
         scan_cli();
         return Ok(());
     }
@@ -370,8 +375,8 @@ fn primary(text: &str) -> egui::Button<'static> {
 
 impl App {
     fn new(ctx: &egui::Context) -> Self {
-        load_fonts(&ctx);
-        style(&ctx);
+        load_fonts(ctx);
+        style(ctx);
         let m = Model {
             cleans: clean::defs()
                 .into_iter()
@@ -421,7 +426,7 @@ impl App {
             gpu_visible: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             hw_visible: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
-        app.scan_all(&ctx);
+        app.scan_all(ctx);
         // Hilo de hardware: sensores cada 2 s (lectura de /sys, muy barata).
         let (m, c, vis) = (app.m.clone(), ctx.clone(), app.hw_visible.clone());
         std::thread::spawn(move || {
@@ -464,7 +469,7 @@ impl App {
             loop {
                 let info = gpu::read(v);
                 let visible = vis.load(std::sync::atomic::Ordering::Relaxed);
-                let procs = (visible || tick % 5 == 0).then(|| gpu::procs(v));
+                let procs = (visible || tick.is_multiple_of(5)).then(|| gpu::procs(v));
                 {
                     let mut g = m.lock().unwrap();
                     if let Some(i) = &info {
@@ -501,7 +506,7 @@ impl App {
             loop {
                 refresh(&m);
                 // La salud del sistema cambia poco: cada 30 s.
-                if tick % 6 == 0 {
+                if tick.is_multiple_of(6) {
                     refresh_health(&m);
                 }
                 tick += 1;
@@ -1415,10 +1420,8 @@ impl App {
                         egui::Sides::new().shrink_left().truncate().show(
                             ui,
                             |ui| {
-                                if !single {
-                                    if chevron(ui, open).clicked() {
-                                        toggle_expand = Some(grp.key.clone());
-                                    }
+                                if !single && chevron(ui, open).clicked() {
+                                    toggle_expand = Some(grp.key.clone());
                                 }
                                 dot(
                                     ui,
@@ -1545,10 +1548,10 @@ impl App {
                 }
             });
         drop(g);
-        if let Some(k) = toggle_expand {
-            if !self.expanded.remove(&k) {
-                self.expanded.insert(k);
-            }
+        if let Some(k) = toggle_expand
+            && !self.expanded.remove(&k)
+        {
+            self.expanded.insert(k);
         }
     }
 
@@ -1792,30 +1795,30 @@ fn scan_cli() {
             );
         }
     }
-    if let Some(v) = gpu::detect() {
-        if let Some(i) = gpu::read(v) {
-            let o = |x: Option<f32>| x.map_or("?".to_string(), |v| format!("{v:.0}"));
-            println!("== Gráfica ==");
+    if let Some(v) = gpu::detect()
+        && let Some(i) = gpu::read(v)
+    {
+        let o = |x: Option<f32>| x.map_or("?".to_string(), |v| format!("{v:.0}"));
+        println!("== Gráfica ==");
+        println!(
+            "{}  {}°C  uso {}%  VRAM {}/{}  {} W (límite {} W, rango {}–{})",
+            i.name,
+            o(i.temp),
+            o(i.util),
+            fmt_bytes(i.mem_used),
+            fmt_bytes(i.mem_total),
+            o(i.power),
+            o(i.power_limit),
+            o(i.power_min),
+            o(i.power_max)
+        );
+        for p in gpu::procs(v).iter().take(8) {
             println!(
-                "{}  {}°C  uso {}%  VRAM {}/{}  {} W (límite {} W, rango {}–{})",
-                i.name,
-                o(i.temp),
-                o(i.util),
-                fmt_bytes(i.mem_used),
-                fmt_bytes(i.mem_total),
-                o(i.power),
-                o(i.power_limit),
-                o(i.power_min),
-                o(i.power_max)
+                "  {:>8}  {}{}",
+                fmt_bytes(p.vram),
+                p.name,
+                if p.closable { "" } else { "  (sistema)" }
             );
-            for p in gpu::procs(v).iter().take(8) {
-                println!(
-                    "  {:>8}  {}{}",
-                    fmt_bytes(p.vram),
-                    p.name,
-                    if p.closable { "" } else { "  (sistema)" }
-                );
-            }
         }
     }
     println!(
@@ -2104,8 +2107,8 @@ impl App {
             }
 
             // ── Rendimiento (AMD) ──
-            if vendor == gpu::Vendor::Amd {
-                if let Some(level) = &i.perf_level {
+            if vendor == gpu::Vendor::Amd
+                && let Some(level) = &i.perf_level {
                     card(ui, |ui| {
                         title(ui, "Modo de rendimiento", 14.5);
                         desc(ui, "Automático ajusta la velocidad según la carga. Bajo = menos calor; Alto = máximo siempre.");
@@ -2121,7 +2124,6 @@ impl App {
                         });
                     });
                 }
-            }
 
             // ── Procesos ──
             if vendor == gpu::Vendor::Nvidia {
@@ -2194,6 +2196,35 @@ impl App {
     }
 }
 
+/// Flecha de desplegar dibujada a mano (no depende de que la fuente tenga ▸/▾).
+fn chevron(ui: &mut egui::Ui, open: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+    let c = rect.center();
+    let s = 4.0;
+    let col = if resp.hovered() { TEXT } else { DIM };
+    let pts = if open {
+        [
+            c + Vec2::new(-s, -s * 0.5),
+            c + Vec2::new(0.0, s * 0.5),
+            c + Vec2::new(s, -s * 0.5),
+        ]
+    } else {
+        [
+            c + Vec2::new(-s * 0.5, -s),
+            c + Vec2::new(s * 0.5, 0.0),
+            c + Vec2::new(-s * 0.5, s),
+        ]
+    };
+    ui.painter()
+        .line_segment([pts[0], pts[1]], Stroke::new(1.8, col));
+    ui.painter()
+        .line_segment([pts[1], pts[2]], Stroke::new(1.8, col));
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2240,33 +2271,4 @@ mod tests {
             }
         }
     }
-}
-
-/// Flecha de desplegar dibujada a mano (no depende de que la fuente tenga ▸/▾).
-fn chevron(ui: &mut egui::Ui, open: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
-    let c = rect.center();
-    let s = 4.0;
-    let col = if resp.hovered() { TEXT } else { DIM };
-    let pts = if open {
-        [
-            c + Vec2::new(-s, -s * 0.5),
-            c + Vec2::new(0.0, s * 0.5),
-            c + Vec2::new(s, -s * 0.5),
-        ]
-    } else {
-        [
-            c + Vec2::new(-s * 0.5, -s),
-            c + Vec2::new(s * 0.5, 0.0),
-            c + Vec2::new(-s * 0.5, s),
-        ]
-    };
-    ui.painter()
-        .line_segment([pts[0], pts[1]], Stroke::new(1.8, col));
-    ui.painter()
-        .line_segment([pts[1], pts[2]], Stroke::new(1.8, col));
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
 }

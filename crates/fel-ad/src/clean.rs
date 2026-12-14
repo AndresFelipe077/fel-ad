@@ -213,7 +213,7 @@ fn docker_df(kind: &str) -> u64 {
 fn journal_size() -> u64 {
     // "Archived and active journals take up 805.4M in the file system."
     sys::run("journalctl", &["--disk-usage"])
-        .and_then(|s| s.split("take up ").nth(1).map(|r| sys::parse_human(r)))
+        .and_then(|s| s.split("take up ").nth(1).map(sys::parse_human))
         .unwrap_or(0)
 }
 

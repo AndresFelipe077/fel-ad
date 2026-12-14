@@ -268,7 +268,7 @@ pub fn procs(v: Vendor) -> Vec<Proc> {
             })
         })
         .collect();
-    out.sort_by(|a, b| b.vram.cmp(&a.vram));
+    out.sort_by_key(|p| std::cmp::Reverse(p.vram));
     out
 }
 

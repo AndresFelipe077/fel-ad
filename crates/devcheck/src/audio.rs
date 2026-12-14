@@ -206,16 +206,17 @@ pub fn hw_capture_gain(card: u32) -> Option<HwGain> {
             let first = v.split(',').next().unwrap_or("");
             if lname.ends_with("capture switch") && switch_on.is_none() {
                 switch_on = Some(first == "on");
-            } else if lname.ends_with("capture volume") && gain.is_none() {
-                if let Ok(val) = first.parse() {
-                    gain = Some(HwGain {
-                        control: cur_name.clone(),
-                        value: val,
-                        min: cur_minmax.0,
-                        max: cur_minmax.1,
-                        switch_on: None,
-                    });
-                }
+            } else if lname.ends_with("capture volume")
+                && gain.is_none()
+                && let Ok(val) = first.parse()
+            {
+                gain = Some(HwGain {
+                    control: cur_name.clone(),
+                    value: val,
+                    min: cur_minmax.0,
+                    max: cur_minmax.1,
+                    switch_on: None,
+                });
             }
         }
     }

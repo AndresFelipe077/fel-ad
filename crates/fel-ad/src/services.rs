@@ -139,16 +139,14 @@ pub fn read(d: &Def) -> State {
             let active = is_active("docker.service");
             // Motor + contenedores (todo cuelga de system.slice/docker-*.scope).
             let mut mem = mem_of("docker.service") + mem_of("containerd.service");
-            if active {
-                if let Ok(rd) = std::fs::read_dir("/sys/fs/cgroup/system.slice") {
-                    for e in rd.flatten() {
-                        let n = e.file_name();
-                        if n.to_string_lossy().starts_with("docker-") {
-                            mem += std::fs::read_to_string(e.path().join("memory.current"))
-                                .ok()
-                                .and_then(|s| s.trim().parse::<u64>().ok())
-                                .unwrap_or(0);
-                        }
+            if active && let Ok(rd) = std::fs::read_dir("/sys/fs/cgroup/system.slice") {
+                for e in rd.flatten() {
+                    let n = e.file_name();
+                    if n.to_string_lossy().starts_with("docker-") {
+                        mem += std::fs::read_to_string(e.path().join("memory.current"))
+                            .ok()
+                            .and_then(|s| s.trim().parse::<u64>().ok())
+                            .unwrap_or(0);
                     }
                 }
             }

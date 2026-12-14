@@ -19,11 +19,11 @@ pub fn dir_size(p: &Path) -> u64 {
             return 0;
         }
         let mut total = md.blocks() * 512;
-        if md.is_dir() {
-            if let Ok(rd) = std::fs::read_dir(p) {
-                for e in rd.flatten() {
-                    total += walk(&e.path(), seen);
-                }
+        if md.is_dir()
+            && let Ok(rd) = std::fs::read_dir(p)
+        {
+            for e in rd.flatten() {
+                total += walk(&e.path(), seen);
             }
         }
         total
@@ -144,7 +144,9 @@ pub fn parse_human(s: &str) -> u64 {
 
 pub fn fmt_bytes(b: u64) -> String {
     let b = b as f64;
-    if b >= 1e9 {
+    if b >= 1e12 {
+        format!("{:.1} TB", b / 1e12)
+    } else if b >= 1e9 {
         format!("{:.1} GB", b / 1e9)
     } else if b >= 1e6 {
         format!("{:.0} MB", b / 1e6)
@@ -232,7 +234,7 @@ pub fn boot_time() -> Option<(f32, f32)> {
         }
         Some(t)
     };
-    let total = line.split(" = ").nth(1).and_then(|p| secs(p))?;
+    let total = line.split(" = ").nth(1).and_then(&secs)?;
     let user = line
         .split(" + ")
         .find(|p| p.contains("(userspace)"))

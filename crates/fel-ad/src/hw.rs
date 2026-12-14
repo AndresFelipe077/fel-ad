@@ -122,7 +122,7 @@ impl Sampler {
     }
 
     pub fn sample(&mut self) -> Snapshot {
-        if self.tick % 15 == 0 {
+        if self.tick.is_multiple_of(15) {
             self.mounts = mounts();
         }
         self.tick += 1;
@@ -208,13 +208,13 @@ impl Sampler {
         // Sensor de temperatura de cada disco (nvme / drivetemp), por su dispositivo.
         let mut temps: HashMap<PathBuf, f32> = HashMap::new();
         for (name, dir) in mons {
-            if name == "nvme" || name == "drivetemp" {
-                if let (Ok(dev), Some(t)) = (
+            if (name == "nvme" || name == "drivetemp")
+                && let (Ok(dev), Some(t)) = (
                     fs::canonicalize(dir.join("device")),
                     inputs(dir, "temp").first(),
-                ) {
-                    temps.insert(dev, t.2 / 1000.0);
-                }
+                )
+            {
+                temps.insert(dev, t.2 / 1000.0);
             }
         }
         let now = Instant::now();
@@ -481,15 +481,14 @@ fn parse_smart(name: &str, v: &Value) -> Health {
         temp: v["temperature"]["current"].as_f64().map(|t| t as f32),
         ..Default::default()
     };
-    if let Some(msgs) = v["smartctl"]["messages"].as_array() {
-        if h.passed.is_none() {
-            if let Some(m) = msgs.iter().find(|m| m["severity"] == "error") {
-                h.problems.push(format!(
-                    "No se pudo leer: {}",
-                    m["string"].as_str().unwrap_or("error")
-                ));
-            }
-        }
+    if let Some(msgs) = v["smartctl"]["messages"].as_array()
+        && h.passed.is_none()
+        && let Some(m) = msgs.iter().find(|m| m["severity"] == "error")
+    {
+        h.problems.push(format!(
+            "No se pudo leer: {}",
+            m["string"].as_str().unwrap_or("error")
+        ));
     }
     let nv = &v["nvme_smart_health_information_log"];
     if nv.is_object() {
@@ -506,12 +505,11 @@ fn parse_smart(name: &str, v: &Value) -> Health {
         if let (Some(s), Some(t)) = (
             nv["available_spare"].as_u64(),
             nv["available_spare_threshold"].as_u64(),
-        ) {
-            if s <= t {
-                h.problems.push(format!(
-                    "Le queda poca reserva para sustituir celdas ({s} %)"
-                ));
-            }
+        ) && s <= t
+        {
+            h.problems.push(format!(
+                "Le queda poca reserva para sustituir celdas ({s} %)"
+            ));
         }
     } else {
         // SATA: primero las estadísticas del dispositivo (estándar), luego los atributos.
@@ -554,6 +552,7 @@ fn parse_smart(name: &str, v: &Value) -> Health {
                 h.problems.push(format!("{n} {what}"));
             }
         }
+        let cycles = v["power_cycle_count"].as_u64().unwrap_or(0);
         if h.written.is_none() {
             for a in &attrs {
                 let n = a["name"].as_str().unwrap_or("");
@@ -566,6 +565,11 @@ fn parse_smart(name: &str, v: &Value) -> Health {
                         r * (32 << 20)
                     } else if n.contains("MiB") {
                         r << 20
+                    } else if r < (1 << 21) && cycles > 20 {
+                        // Leído como sectores serían menos de 1 GiB: imposible en un disco
+                        // encendido decenas de veces. Algunos SSD (p. ej. WD Green con
+                        // controlador Silicon Motion) que smartctl no reconoce lo cuentan en GiB.
+                        r << 30
                     } else {
                         r * 512
                     });
@@ -588,12 +592,21 @@ fn parse_smart(name: &str, v: &Value) -> Health {
             }
         }
     }
-    if let Some(l) = h.life_used {
-        if l >= 90.0 {
-            h.problems.push(format!(
-                "Ha gastado el {l:.0} % de su vida útil: haz copia de seguridad"
-            ));
-        }
+    // Horas encendido poco creíbles: menos de 5 min por encendido de media (firmware que
+    // no las cuenta bien). Mejor no mostrar un dato falso.
+    let cycles = v["power_cycle_count"].as_u64().unwrap_or(0);
+    if let Some(hrs) = h.hours
+        && cycles > 20
+        && hrs * 60 < cycles * 5
+    {
+        h.hours = None;
+    }
+    if let Some(l) = h.life_used
+        && l >= 90.0
+    {
+        h.problems.push(format!(
+            "Ha gastado el {l:.0} % de su vida útil: haz copia de seguridad"
+        ));
     }
     if h.passed == Some(false) {
         h.problems.insert(
@@ -633,5 +646,26 @@ mod tests {
         assert_eq!(h.written, Some(1000 << 30));
         assert_eq!(h.life_used, Some(3.0));
         assert_eq!(h.level(), 1);
+    }
+
+    /// Muestra real: WD Green 2.5 480GB, que smartctl 7.4 no reconoce. El atributo 241 viene
+    /// en GiB (aunque se llame Total_LBAs_Written) y las horas encendido no son creíbles.
+    #[test]
+    fn wd_green_real() {
+        let v: Value = serde_json::from_str(
+            r#"{"model_name":"WD Green 2.5 480GB","smart_status":{"passed":true},
+            "power_on_time":{"hours":24},"power_cycle_count":461,"temperature":{"current":26},
+            "ata_smart_attributes":{"table":[
+            {"id":5,"name":"Reallocated_Sector_Ct","value":100,"raw":{"value":0}},
+            {"id":169,"name":"Unknown_Attribute","value":100,"raw":{"value":147}},
+            {"id":233,"name":"Media_Wearout_Indicator","value":100,"raw":{"value":1514}},
+            {"id":241,"name":"Total_LBAs_Written","value":253,"raw":{"value":1288}}]}}"#,
+        )
+        .unwrap();
+        let h = parse_smart("sda", &v);
+        assert_eq!(h.written, Some(1288 << 30));
+        assert_eq!(h.hours, None);
+        assert_eq!(h.life_used, Some(0.0));
+        assert_eq!(h.level(), 0);
     }
 }

@@ -168,6 +168,16 @@ fel-ad/
 - **Tamaños en disco**: bloques reales, contando una sola vez los archivos con *hardlinks* (uv, pnpm y cargo los usan mucho).
 - **devcheck**: `udev` para cámaras, `pactl subscribe` para audio (cubre USB y Bluetooth), agrupación de eventos para que una webcam con micro salga en una sola ventana.
 
+### Buenas prácticas y skills
+
+Las reglas de trabajo del proyecto están en [`CLAUDE.md`](CLAUDE.md): diseño responsive, símbolos permitidos, hilos, seguridad, calidad y formato de commits. En `.claude/skills/` hay tres procedimientos paso a paso. Claude Code los carga solo, y una persona también puede seguirlos:
+
+| Skill | Para qué |
+|---|---|
+| [`verificar-ui`](.claude/skills/verificar-ui/SKILL.md) | Capturas a 400/720/1600 px y comprobación de símbolos (`glifos.sh`, `hoja.sh`). |
+| [`nueva-funcion`](.claude/skills/nueva-funcion/SKILL.md) | Cómo añadir un servicio, algo de limpieza, un aviso de salud, un dato de hardware, una acción o una pestaña. |
+| [`publicar`](.claude/skills/publicar/SKILL.md) | Formato, clippy sin avisos, pruebas, instalación, README, commit y push. |
+
 ### Compilar a mano
 
 ```bash

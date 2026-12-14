@@ -818,6 +818,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_kittest",
+ "libc",
  "serde_json",
 ]
 

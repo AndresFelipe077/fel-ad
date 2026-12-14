@@ -412,20 +412,20 @@ fn test_source(
 
     let mut checks = vec![];
     let mut actions = vec![];
-    if let Some(card) = node.card {
-        if let Some(g) = audio::hw_capture_gain(card) {
-            if g.switch_on == Some(false) {
-                checks.push(err("Captura apagada en el hardware"));
-                actions.push(Action::FixGain(card, g.clone()));
-            } else if g.pct() == 0 {
-                checks.push(err("Ganancia de hardware en 0 %: no se grabará nada"));
-                actions.push(Action::FixGain(card, g.clone()));
-            } else if g.pct() < 40 {
-                checks.push(warn(format!("Ganancia de hardware baja ({} %)", g.pct())));
-                actions.push(Action::FixGain(card, g.clone()));
-            } else {
-                checks.push(ok(format!("Ganancia de hardware {} %", g.pct())));
-            }
+    if let Some(card) = node.card
+        && let Some(g) = audio::hw_capture_gain(card)
+    {
+        if g.switch_on == Some(false) {
+            checks.push(err("Captura apagada en el hardware"));
+            actions.push(Action::FixGain(card, g.clone()));
+        } else if g.pct() == 0 {
+            checks.push(err("Ganancia de hardware en 0 %: no se grabará nada"));
+            actions.push(Action::FixGain(card, g.clone()));
+        } else if g.pct() < 40 {
+            checks.push(warn(format!("Ganancia de hardware baja ({} %)", g.pct())));
+            actions.push(Action::FixGain(card, g.clone()));
+        } else {
+            checks.push(ok(format!("Ganancia de hardware {} %", g.pct())));
         }
     }
     if node.mute {

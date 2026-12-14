@@ -253,7 +253,7 @@ fn spawn_pipewire(tx: Sender<Ev>) {
                     "remove" => {
                         if let Some((_, desc)) = known.remove(&(kind, idx)) {
                             let icon = if kind == Kind::Source {
-                                "🎙️"
+                                "🎙️" // glifos-ok: va a notify-send (fuentes del sistema)
                             } else {
                                 "🔊"
                             };
