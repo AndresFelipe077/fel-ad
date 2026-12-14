@@ -84,6 +84,25 @@ pub fn as_root(script: &str) -> Result<(), String> {
     run_ok("pkexec", &["/bin/sh", "-c", script])
 }
 
+/// Como `as_root`, pero devuelve lo que el script escribe en la salida.
+pub fn as_root_output(script: &str) -> Result<String, String> {
+    let out = Command::new("pkexec")
+        .args(["/bin/sh", "-c", script])
+        .env("LC_ALL", "C.UTF-8")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    match out.status.code() {
+        Some(126) | Some(127) => Err("Autorización cancelada".into()),
+        _ if !out.status.success() => Err(String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .last()
+            .unwrap_or("Falló")
+            .to_string()),
+        _ => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+    }
+}
+
 pub fn has(cmd: &str) -> bool {
     run("sh", &["-c", &format!("command -v {cmd}")]).is_some()
 }

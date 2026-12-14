@@ -19,6 +19,7 @@ ldconfig -p 2>/dev/null | grep -q 'libclang' || { echo "✕ Falta libclang (para
 for t in pactl parec amixer; do
   command -v "$t" >/dev/null || echo "⚠ Falta '$t' (devcheck lo usa): sudo apt install pulseaudio-utils alsa-utils"
 done
+command -v smartctl >/dev/null || echo "⚠ Falta smartctl (fel-ad lo usa para la salud de los discos): sudo apt install smartmontools"
 
 echo "→ Compilando (release)…"
 cargo build --release

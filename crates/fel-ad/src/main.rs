@@ -4,8 +4,11 @@
 mod clean;
 mod docker;
 mod gpu;
+mod health;
+mod hw;
 mod services;
 mod sys;
+mod view_hw;
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, RichText, Sense,
@@ -39,6 +42,7 @@ enum Tab {
     Servicios,
     Docker,
     Grafica,
+    Hardware,
     Limpieza,
 }
 
@@ -88,6 +92,15 @@ struct Model {
     nopass: bool,
     toast: Option<(String, Color32, Instant)>,
     gpu: GpuState,
+    /// Avisos de «Salud del sistema» (None = aún revisando).
+    health: Option<Vec<health::Issue>>,
+    /// Claves de avisos con un arreglo en curso.
+    health_busy: HashSet<String>,
+    hw: Option<hw::Snapshot>,
+    /// Historial (temperatura °C, uso %) del procesador.
+    cpu_hist: std::collections::VecDeque<(f32, f32)>,
+    smart: Option<hw::SmartCache>,
+    smart_busy: bool,
 }
 
 #[derive(Default)]
@@ -126,6 +139,8 @@ enum Act {
     GpuPerf(&'static str),
     GpuClose(u32, String),
     Open(&'static str, &'static [&'static str]),
+    HealthFix(String, health::Fix),
+    SmartCheck,
 }
 
 struct App {
@@ -135,6 +150,7 @@ struct App {
     expanded: HashSet<String>,
     kill_confirm: Option<u32>,
     gpu_visible: Arc<std::sync::atomic::AtomicBool>,
+    hw_visible: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn main() -> eframe::Result {
@@ -389,6 +405,12 @@ impl App {
             nopass: services::nopass_installed(),
             toast: None,
             gpu: GpuState::default(),
+            health: None,
+            health_busy: HashSet::new(),
+            hw: None,
+            cpu_hist: Default::default(),
+            smart: hw::smart_cached(),
+            smart_busy: false,
         };
         let app = App {
             m: Arc::new(Mutex::new(m)),
@@ -397,8 +419,31 @@ impl App {
             expanded: HashSet::new(),
             kill_confirm: None,
             gpu_visible: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hw_visible: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         app.scan_all(&ctx);
+        // Hilo de hardware: sensores cada 2 s (lectura de /sys, muy barata).
+        let (m, c, vis) = (app.m.clone(), ctx.clone(), app.hw_visible.clone());
+        std::thread::spawn(move || {
+            let mut s = hw::Sampler::new();
+            loop {
+                let snap = s.sample();
+                {
+                    let mut g = m.lock().unwrap();
+                    if let (Some(t), Some(u)) = (snap.cpu.temp, snap.cpu.usage) {
+                        g.cpu_hist.push_back((t, u));
+                        while g.cpu_hist.len() > 60 {
+                            g.cpu_hist.pop_front();
+                        }
+                    }
+                    g.hw = Some(snap);
+                }
+                if vis.load(std::sync::atomic::Ordering::Relaxed) {
+                    c.request_repaint();
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        });
         // Hilo de la gráfica: lectura cada 2 s (procesos solo con la pestaña abierta).
         let (m, c, vis) = (app.m.clone(), ctx.clone(), app.gpu_visible.clone());
         std::thread::spawn(move || {
@@ -452,8 +497,14 @@ impl App {
                 g.boot = b;
                 g.power = p;
             }
+            let mut tick = 0u32;
             loop {
                 refresh(&m);
+                // La salud del sistema cambia poco: cada 30 s.
+                if tick % 6 == 0 {
+                    refresh_health(&m);
+                }
+                tick += 1;
                 ctx.request_repaint();
                 std::thread::sleep(REFRESH);
             }
@@ -667,6 +718,55 @@ impl App {
                 m.lock().unwrap().last_freed = None;
                 self.scan_all(ctx);
             }
+            Act::HealthFix(key, fix) => {
+                if let health::Fix::Goto(t) = fix {
+                    self.tab = if t == "limpieza" {
+                        Tab::Limpieza
+                    } else {
+                        Tab::Hardware
+                    };
+                    return;
+                }
+                m.lock().unwrap().health_busy.insert(key.clone());
+                std::thread::spawn(move || {
+                    let res = health::apply(&fix);
+                    refresh_health(&m);
+                    let mut g = m.lock().unwrap();
+                    g.health_busy.remove(&key);
+                    g.toast = Some(match res {
+                        Ok(msg) => (msg, GREEN, Instant::now()),
+                        Err(e) => (e, RED, Instant::now()),
+                    });
+                    ctx2.request_repaint();
+                });
+            }
+            Act::SmartCheck => {
+                m.lock().unwrap().smart_busy = true;
+                std::thread::spawn(move || {
+                    let res = hw::smart_check();
+                    let mut g = m.lock().unwrap();
+                    g.smart_busy = false;
+                    match res {
+                        Ok(c) => {
+                            let bad = c.disks.iter().filter(|d| d.level() > 0).count();
+                            g.toast = Some(if bad == 0 {
+                                ("Discos revisados: todo bien".into(), GREEN, Instant::now())
+                            } else {
+                                (
+                                    format!("{bad} disco(s) necesitan atención"),
+                                    ORANGE,
+                                    Instant::now(),
+                                )
+                            });
+                            g.smart = Some(c);
+                        }
+                        Err(e) => g.toast = Some((e, RED, Instant::now())),
+                    }
+                    drop(g);
+                    refresh_health(&m);
+                    ctx2.request_repaint();
+                });
+            }
         }
     }
 
@@ -733,6 +833,21 @@ impl App {
     }
 }
 
+/// Revisa la salud del sistema (fuera del lock).
+fn refresh_health(m: &Shared) {
+    let (disks, temp) = {
+        let g = m.lock().unwrap();
+        (g.disks.clone(), g.hw.as_ref().and_then(|h| h.cpu.temp))
+    };
+    let smart = hw::smart_cached();
+    let issues = health::check(&health::Inputs {
+        disks: &disks,
+        cpu_temp: temp,
+        smart: smart.as_ref(),
+    });
+    m.lock().unwrap().health = Some(issues);
+}
+
 /// Lee el estado real (fuera del lock, que solo se toma para escribir).
 fn refresh(m: &Shared) {
     let defs: Vec<services::Def> = m
@@ -796,12 +911,17 @@ impl App {
                         self.tab == Tab::Grafica,
                         std::sync::atomic::Ordering::Relaxed,
                     );
+                    self.hw_visible.store(
+                        self.tab == Tab::Hardware,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                     ui.add_space(10.0);
                     match self.tab {
                         Tab::Inicio => self.view_home(ui, &mut acts),
                         Tab::Servicios => self.view_services(ui, &mut acts),
                         Tab::Docker => self.view_docker(ui, &mut acts),
                         Tab::Grafica => self.view_gpu(ui, &mut acts),
+                        Tab::Hardware => self.view_hw(ui, &mut acts),
                         Tab::Limpieza => self.view_clean(ui, &mut acts),
                     }
                 });
@@ -826,6 +946,7 @@ impl App {
         if has_gpu {
             tabs.push((Tab::Grafica, "Gráfica", "GPU"));
         }
+        tabs.push((Tab::Hardware, "Hardware", "HW"));
         tabs.push((Tab::Limpieza, "Limpieza", "Limpiar"));
 
         let h = 34.0;
@@ -903,6 +1024,7 @@ impl App {
         let mut go = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let g = self.m.lock().unwrap();
+            view_hw::health_card(ui, &g, acts);
             // Acciones rápidas: encender/apagar lo que corre en segundo plano.
             card(ui, |ui| {
                 title(ui, "Acciones rápidas", 15.0);
@@ -1701,6 +1823,73 @@ fn scan_cli() {
         services::power_profile(),
         sys::boot_time()
     );
+    println!("== Hardware ==");
+    let mut s = hw::Sampler::new();
+    s.sample();
+    std::thread::sleep(Duration::from_millis(500));
+    let h = s.sample();
+    let c = &h.cpu;
+    println!(
+        "{}  {} hilos  {:?} °C  uso {:?} %  {:?} MHz  modo {:?}",
+        c.model,
+        c.threads,
+        c.temp,
+        c.usage.map(|u| u.round()),
+        c.freq.map(|f| f.round()),
+        c.governor
+    );
+    for r in &h.board {
+        println!("    {:<20} {:.0} °C", r.label, r.value);
+    }
+    for f in &h.fans {
+        println!("    {:<20} {:.0} RPM", f.label, f.value);
+    }
+    println!("    ventiladores a 0 RPM: {}", h.fans_idle);
+    let smart = hw::smart_cached();
+    for d in &h.disks {
+        println!(
+            "{:<10} {:<22} {:<10} {:>9}  {:?} °C  {:?}",
+            d.name,
+            d.model,
+            d.kind,
+            fmt_bytes(d.size),
+            d.temp,
+            d.mounts
+        );
+        if let Some(x) = smart
+            .as_ref()
+            .and_then(|c| c.disks.iter().find(|x| x.name == d.name))
+        {
+            println!(
+                "           salud={} vida usada={:?} % escrito={:?} horas={:?} {:?}",
+                x.level(),
+                x.life_used,
+                x.written.map(fmt_bytes),
+                x.hours,
+                x.problems
+            );
+        }
+    }
+    println!("== Salud del sistema ==");
+    let issues = health::check(&health::Inputs {
+        disks: &sys::disks(),
+        cpu_temp: c.temp,
+        smart: smart.as_ref(),
+    });
+    for i in &issues {
+        let fixes: Vec<&str> = i.fixes.iter().map(|f| f.0).collect();
+        println!(
+            "[{}] {}\n      {}\n      arreglos: {:?}",
+            match i.level {
+                health::Level::Bad => "MAL",
+                health::Level::Warn => "AVISO",
+                health::Level::Info => "info",
+            },
+            i.title,
+            i.detail,
+            fixes
+        );
+    }
 }
 
 // ───────────────────────── Gráfica ─────────────────────────
@@ -2023,6 +2212,7 @@ mod tests {
             (Tab::Servicios, "servicios"),
             (Tab::Docker, "docker"),
             (Tab::Grafica, "grafica"),
+            (Tab::Hardware, "hardware"),
             (Tab::Limpieza, "limpieza"),
         ];
         for (w, h) in [(400.0, 860.0), (720.0, 860.0), (1600.0, 900.0)] {

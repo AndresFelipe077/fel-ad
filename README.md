@@ -20,9 +20,10 @@ Ligero, nativo (egui + OpenGL), sin Electron y con un diseño oscuro tipo macOS.
 
 | Pestaña | Qué hace |
 |---|---|
-| **Inicio** | Acciones rápidas (interruptores para encender/apagar Whisper, MySQL, Docker, todos los contenedores…), uso de RAM y disco, tiempo de arranque y qué se puede mejorar. |
+| **Inicio** | **Salud del sistema**: servicios o programas de inicio de sesión que fallan (con la explicación en español y arreglo de un clic), discos casi llenos o con problemas, procesador demasiado caliente y reinicios pendientes. Acciones rápidas (interruptores para encender/apagar Whisper, MySQL, Docker, todos los contenedores…), uso de RAM y disco, tiempo de arranque y qué se puede mejorar. |
 | **Servicios** | Cada servicio con su interruptor **Encendido/Apagado** (ahora mismo) y otro de **Iniciar con el sistema**. Perfil de energía (Ahorro / Equilibrado / Rendimiento). |
 | **Gráfica** | Aparece si tienes NVIDIA o AMD. Monitor en vivo (temperatura, uso, VRAM, consumo, reloj, ventilador) con historial de 2 min, **límite de potencia** (Silencioso / Equilibrado / Máximo, opcionalmente permanente), procesos que usan la gráfica con botón para **cerrar los tuyos**, y accesos al panel de NVIDIA y a CoolerControl. |
+| **Hardware** | Procesador (temperatura, uso, frecuencia, modo) con historial de 2 min, sensores de la placa base y ventiladores, y cada disco con su temperatura, velocidad de lectura/escritura y qué contiene. **Revisar salud** lee el autodiagnóstico SMART de todos los discos (vida útil usada, total escrito, horas encendido, sectores dañados) con una sola contraseña. |
 | **Docker** | Contenedores **agrupados por proyecto** (Docker Compose, Supabase CLI o sueltos), con RAM por grupo y por contenedor. Apaga o enciende **uno, un grupo o todos de golpe**. |
 | **Limpieza** | Mide lo que se puede liberar y te deja elegir: APT, imágenes y caché de Docker, carpetas `target/` de Rust, cachés de navegador, Flatpak, uv/npm/pnpm, Gradle, registros del sistema… |
 
@@ -46,7 +47,7 @@ Probado en **Pop!_OS 24.04 (COSMIC)**. Debería funcionar en cualquier Ubuntu/De
 
 ```bash
 # Dependencias de compilación
-sudo apt install build-essential pkg-config libudev-dev libclang-dev pulseaudio-utils alsa-utils
+sudo apt install build-essential pkg-config libudev-dev libclang-dev pulseaudio-utils alsa-utils smartmontools
 # Rust (si no lo tienes)
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
@@ -92,6 +93,8 @@ Ejemplos:
 - **Apagar todos los contenedores de golpe**: *Docker → Apagar todos* (o el interruptor «Contenedores» en Inicio).
 - **Arrancar el PC más rápido**: *Servicios → Docker (motor) →* «Arranque: bajo demanda». Docker arrancará solo la primera vez que lo uses (`docker ps`, `supabase start`…). También puedes desactivar «Esperar a la red al arrancar».
 - **Bajar el calor y ruido de la gráfica**: *Gráfica → Límite de potencia → Silencioso*. Activa «Mantener al reiniciar» para que se aplique siempre (crea `fel-ad-gpu-power.service`; se quita al volver a desactivarlo).
+- **Arreglar un fallo de inicio de sesión**: *Inicio → Salud del sistema →* «Desactivar». Para los programas de inicio automático crea `~/.config/autostart/<nombre>.desktop` con `Hidden=true`, que lo anula solo para tu usuario. **Para deshacerlo, borra ese archivo.**
+- **Revisar los discos**: *Hardware → Discos →* «Revisar salud». El resultado se guarda en `~/.cache/fel-ad/smart.json` y se sigue mostrando sin volver a pedir contraseña. Inicio te recuerda revisarlos si pasa más de un mes.
 - **Liberar VRAM**: *Gráfica → Qué está usando la gráfica →* «Cerrar» en el programa que quieras (pide confirmación; los procesos del escritorio no se pueden cerrar desde aquí).
 - **Liberar espacio**: *Limpieza →* marca lo que quieras → **Limpiar** → confirmar.
 
@@ -122,6 +125,8 @@ Si OBS está abierto, devcheck no abre la imagen de la cámara para no quitárse
 - **No limpia la caché de un navegador abierto** (te pide cerrarlo) y se salta las apps Flatpak en ejecución.
 - **No sigue enlaces simbólicos** al borrar, y solo borra rutas fijas y conocidas.
 - **No toca kernels** ni paquetes instalados.
+- **No desactiva servicios del sistema** desde Salud del sistema: solo reintenta u oculta el aviso. Desactivar solo se ofrece para cosas de tu usuario, y es reversible.
+- **SMART es solo lectura**: no lanza autotests ni cambia nada en el disco.
 - **No hace overclock** ni toca voltajes: el límite de potencia solo se mueve dentro del rango que permite el fabricante.
 - Solo deja cerrar procesos **tuyos** que no sean parte del escritorio, y con `SIGTERM` (el programa puede guardar y salir limpio).
 - Si Docker está en modo *bajo demanda* y apagado, **no lo despierta** al medir ni al mostrar el estado.
@@ -140,6 +145,9 @@ fel-ad/
 │   │       ├── services.rs  servicios systemd/snap, arranque, polkit, energía
 │   │       ├── docker.rs    contenedores agrupados por proyecto
 │   │       ├── gpu.rs       gráfica: NVIDIA (nvidia-smi) y AMD (sysfs)
+│   │       ├── hw.rs        procesador, sensores, ventiladores, discos y SMART
+│   │       ├── health.rs    salud del sistema: avisos y arreglos
+│   │       ├── view_hw.rs   interfaz de Salud del sistema y Hardware
 │   │       ├── clean.rs     qué se puede limpiar, cómo se mide y cómo se limpia
 │   │       └── sys.rs       tamaños en disco, memoria, arranque, comandos
 │   └── devcheck/        prueba de dispositivos
