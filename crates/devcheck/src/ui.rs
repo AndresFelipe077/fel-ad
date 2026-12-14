@@ -122,8 +122,10 @@ pub fn run(targets: Vec<Target>, from_daemon: bool) -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Chequeo de dispositivos")
             .with_icon(
-                eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icons/png/256x256/devcheck.png"))
-                    .unwrap_or_default(),
+                eframe::icon_data::from_png_bytes(include_bytes!(
+                    "../../../assets/icons/png/256x256/devcheck.png"
+                ))
+                .unwrap_or_default(),
             )
             .with_app_id("devcheck")
             .with_inner_size([460.0, h.clamp(260.0, 860.0)])

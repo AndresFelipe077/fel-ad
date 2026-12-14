@@ -22,6 +22,7 @@ Ligero, nativo (egui + OpenGL), sin Electron y con un diseño oscuro tipo macOS.
 |---|---|
 | **Inicio** | Acciones rápidas (interruptores para encender/apagar Whisper, MySQL, Docker, todos los contenedores…), uso de RAM y disco, tiempo de arranque y qué se puede mejorar. |
 | **Servicios** | Cada servicio con su interruptor **Encendido/Apagado** (ahora mismo) y otro de **Iniciar con el sistema**. Perfil de energía (Ahorro / Equilibrado / Rendimiento). |
+| **Gráfica** | Aparece si tienes NVIDIA o AMD. Monitor en vivo (temperatura, uso, VRAM, consumo, reloj, ventilador) con historial de 2 min, **límite de potencia** (Silencioso / Equilibrado / Máximo, opcionalmente permanente), procesos que usan la gráfica con botón para **cerrar los tuyos**, y accesos al panel de NVIDIA y a CoolerControl. |
 | **Docker** | Contenedores **agrupados por proyecto** (Docker Compose, Supabase CLI o sueltos), con RAM por grupo y por contenedor. Apaga o enciende **uno, un grupo o todos de golpe**. |
 | **Limpieza** | Mide lo que se puede liberar y te deja elegir: APT, imágenes y caché de Docker, carpetas `target/` de Rust, cachés de navegador, Flatpak, uv/npm/pnpm, Gradle, registros del sistema… |
 
@@ -90,6 +91,8 @@ Ejemplos:
 - **Apagar un proyecto de Supabase entero**: *Docker →* interruptor del grupo. Para uno solo, despliega el grupo (▸) y usa el interruptor del contenedor.
 - **Apagar todos los contenedores de golpe**: *Docker → Apagar todos* (o el interruptor «Contenedores» en Inicio).
 - **Arrancar el PC más rápido**: *Servicios → Docker (motor) →* «Arranque: bajo demanda». Docker arrancará solo la primera vez que lo uses (`docker ps`, `supabase start`…). También puedes desactivar «Esperar a la red al arrancar».
+- **Bajar el calor y ruido de la gráfica**: *Gráfica → Límite de potencia → Silencioso*. Activa «Mantener al reiniciar» para que se aplique siempre (crea `fel-ad-gpu-power.service`; se quita al volver a desactivarlo).
+- **Liberar VRAM**: *Gráfica → Qué está usando la gráfica →* «Cerrar» en el programa que quieras (pide confirmación; los procesos del escritorio no se pueden cerrar desde aquí).
 - **Liberar espacio**: *Limpieza →* marca lo que quieras → **Limpiar** → confirmar.
 
 #### Contraseñas
@@ -119,6 +122,8 @@ Si OBS está abierto, devcheck no abre la imagen de la cámara para no quitárse
 - **No limpia la caché de un navegador abierto** (te pide cerrarlo) y se salta las apps Flatpak en ejecución.
 - **No sigue enlaces simbólicos** al borrar, y solo borra rutas fijas y conocidas.
 - **No toca kernels** ni paquetes instalados.
+- **No hace overclock** ni toca voltajes: el límite de potencia solo se mueve dentro del rango que permite el fabricante.
+- Solo deja cerrar procesos **tuyos** que no sean parte del escritorio, y con `SIGTERM` (el programa puede guardar y salir limpio).
 - Si Docker está en modo *bajo demanda* y apagado, **no lo despierta** al medir ni al mostrar el estado.
 - Las tareas de administrador se ejecutan con `pkexec` y comandos fijos. Todas las de la limpieza van juntas: **una sola contraseña**.
 
@@ -134,6 +139,7 @@ fel-ad/
 │   │       ├── main.rs      interfaz (egui): pestañas, tarjetas, acciones
 │   │       ├── services.rs  servicios systemd/snap, arranque, polkit, energía
 │   │       ├── docker.rs    contenedores agrupados por proyecto
+│   │       ├── gpu.rs       gráfica: NVIDIA (nvidia-smi) y AMD (sysfs)
 │   │       ├── clean.rs     qué se puede limpiar, cómo se mide y cómo se limpia
 │   │       └── sys.rs       tamaños en disco, memoria, arranque, comandos
 │   └── devcheck/        prueba de dispositivos

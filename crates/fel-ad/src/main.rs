@@ -3,6 +3,7 @@
 
 mod clean;
 mod docker;
+mod gpu;
 mod services;
 mod sys;
 
@@ -35,6 +36,7 @@ enum Tab {
     Inicio,
     Servicios,
     Docker,
+    Grafica,
     Limpieza,
 }
 
@@ -83,6 +85,22 @@ struct Model {
     docker: DockerState,
     nopass: bool,
     toast: Option<(String, Color32, Instant)>,
+    gpu: GpuState,
+}
+
+#[derive(Default)]
+struct GpuState {
+    vendor: Option<gpu::Vendor>,
+    detected: bool,
+    info: Option<gpu::Info>,
+    procs: Vec<gpu::Proc>,
+    /// Historial (temperatura °C, uso %) de los últimos ~2 min.
+    hist: std::collections::VecDeque<(f32, f32)>,
+    persisted: Option<u32>,
+    persist_pref: bool,
+    busy: bool,
+    nvidia_settings: bool,
+    coolercontrol: bool,
 }
 
 type Shared = Arc<Mutex<Model>>;
@@ -102,6 +120,10 @@ enum Act {
     DevCheck,
     Clean,
     Rescan,
+    GpuPower(u32, bool),
+    GpuPerf(&'static str),
+    GpuClose(u32, String),
+    Open(&'static str),
 }
 
 struct App {
@@ -109,6 +131,8 @@ struct App {
     tab: Tab,
     confirm: bool,
     expanded: HashSet<String>,
+    kill_confirm: Option<u32>,
+    gpu_visible: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn main() -> eframe::Result {
@@ -126,8 +150,10 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Felpil Admin")
             .with_icon(
-                eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icons/png/256x256/fel-ad.png"))
-                    .unwrap_or_default(),
+                eframe::icon_data::from_png_bytes(include_bytes!(
+                    "../../../assets/icons/png/256x256/fel-ad.png"
+                ))
+                .unwrap_or_default(),
             )
             .with_app_id("fel-ad")
             .with_inner_size([640.0, 780.0])
@@ -356,14 +382,59 @@ impl App {
             },
             nopass: services::nopass_installed(),
             toast: None,
+            gpu: GpuState::default(),
         };
         let app = App {
             m: Arc::new(Mutex::new(m)),
             tab: Tab::Inicio,
             confirm: false,
             expanded: HashSet::new(),
+            kill_confirm: None,
+            gpu_visible: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         app.scan_all(&cc.egui_ctx);
+        // Hilo de la gráfica: lectura cada 2 s (procesos solo con la pestaña abierta).
+        let (m, ctx, vis) = (app.m.clone(), cc.egui_ctx.clone(), app.gpu_visible.clone());
+        std::thread::spawn(move || {
+            let vendor = gpu::detect();
+            {
+                let mut g = m.lock().unwrap();
+                g.gpu.vendor = vendor;
+                g.gpu.detected = true;
+                g.gpu.persisted = gpu::persisted_limit();
+                g.gpu.persist_pref = g.gpu.persisted.is_some();
+                g.gpu.nvidia_settings = gpu::tool("nvidia-settings");
+                g.gpu.coolercontrol = gpu::tool("coolercontrol");
+            }
+            ctx.request_repaint();
+            let Some(v) = vendor else { return };
+            let mut tick = 0u32;
+            loop {
+                let info = gpu::read(v);
+                let visible = vis.load(std::sync::atomic::Ordering::Relaxed);
+                let procs = (visible || tick % 5 == 0).then(|| gpu::procs(v));
+                {
+                    let mut g = m.lock().unwrap();
+                    if let Some(i) = &info {
+                        g.gpu
+                            .hist
+                            .push_back((i.temp.unwrap_or(0.0), i.util.unwrap_or(0.0)));
+                        while g.gpu.hist.len() > 60 {
+                            g.gpu.hist.pop_front();
+                        }
+                    }
+                    g.gpu.info = info;
+                    if let Some(p) = procs {
+                        g.gpu.procs = p;
+                    }
+                }
+                if visible {
+                    ctx.request_repaint();
+                }
+                tick += 1;
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        });
         // Hilo de refresco: servicios, Docker y memoria cada pocos segundos.
         let (m, ctx) = (app.m.clone(), cc.egui_ctx.clone());
         std::thread::spawn(move || {
@@ -528,6 +599,63 @@ impl App {
                 m.lock().unwrap().toast = Some((msg.0, msg.1, Instant::now()));
             }
             Act::Clean => self.run_clean(ctx),
+            Act::GpuPower(w, persist) => {
+                m.lock().unwrap().gpu.busy = true;
+                std::thread::spawn(move || {
+                    let res = gpu::set_power_limit(w, persist);
+                    let v = m.lock().unwrap().gpu.vendor;
+                    let info = v.and_then(gpu::read);
+                    let mut g = m.lock().unwrap();
+                    g.gpu.busy = false;
+                    g.gpu.persisted = gpu::persisted_limit();
+                    g.gpu.persist_pref = g.gpu.persisted.is_some();
+                    if info.is_some() {
+                        g.gpu.info = info;
+                    }
+                    g.toast = Some(match res {
+                        Ok(_) if persist => (
+                            format!("Límite de {w} W (también al reiniciar)"),
+                            GREEN,
+                            Instant::now(),
+                        ),
+                        Ok(_) => (format!("Límite de potencia: {w} W"), GREEN, Instant::now()),
+                        Err(e) => (e, RED, Instant::now()),
+                    });
+                    ctx2.request_repaint();
+                });
+            }
+            Act::GpuPerf(level) => {
+                m.lock().unwrap().gpu.busy = true;
+                std::thread::spawn(move || {
+                    let res = gpu::set_amd_perf(level);
+                    let mut g = m.lock().unwrap();
+                    g.gpu.busy = false;
+                    g.gpu.info = g.gpu.vendor.and_then(gpu::read);
+                    g.toast = Some(match res {
+                        Ok(_) => (
+                            format!("Rendimiento de la GPU: {level}"),
+                            GREEN,
+                            Instant::now(),
+                        ),
+                        Err(e) => (e, RED, Instant::now()),
+                    });
+                    ctx2.request_repaint();
+                });
+            }
+            Act::GpuClose(pid, name) => {
+                let res = gpu::close(pid);
+                let mut g = m.lock().unwrap();
+                g.toast = Some(match res {
+                    Ok(_) => (format!("Cerrando {name}…"), GREEN, Instant::now()),
+                    Err(e) => (e, RED, Instant::now()),
+                });
+                g.gpu.procs.retain(|p| p.pid != pid);
+            }
+            Act::Open(cmd) => {
+                if let Err(e) = gpu::open(cmd) {
+                    m.lock().unwrap().toast = Some((e, RED, Instant::now()));
+                }
+            }
             Act::Rescan => {
                 m.lock().unwrap().last_freed = None;
                 self.scan_all(ctx);
@@ -642,11 +770,16 @@ impl eframe::App for App {
                 });
                 ui.add_space(8.0);
                 self.tabs(ui);
+                self.gpu_visible.store(
+                    self.tab == Tab::Grafica,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 ui.add_space(10.0);
                 match self.tab {
                     Tab::Inicio => self.view_home(ui, &mut acts),
                     Tab::Servicios => self.view_services(ui, &mut acts),
                     Tab::Docker => self.view_docker(ui, &mut acts),
+                    Tab::Grafica => self.view_gpu(ui, &mut acts),
                     Tab::Limpieza => self.view_clean(ui, &mut acts),
                 }
             });
@@ -666,12 +799,16 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    let tabs = [
+                    let has_gpu = self.m.lock().unwrap().gpu.vendor.is_some();
+                    let mut tabs = vec![
                         (Tab::Inicio, "Inicio"),
                         (Tab::Servicios, "Servicios"),
                         (Tab::Docker, "Docker"),
-                        (Tab::Limpieza, "Limpieza"),
                     ];
+                    if has_gpu {
+                        tabs.push((Tab::Grafica, "Gráfica"));
+                    }
+                    tabs.push((Tab::Limpieza, "Limpieza"));
                     let w = (ui.available_width() - 2.0 * (tabs.len() as f32 - 1.0))
                         / tabs.len() as f32;
                     for (t, name) in tabs {
@@ -762,6 +899,35 @@ impl App {
                     }
                 });
             });
+
+            // Gráfica (resumen)
+            if let (Some(_), Some(i)) = (g.gpu.vendor, &g.gpu.info) {
+                card(ui, |ui| {
+                    egui::Sides::new().shrink_left().truncate().show(
+                        ui,
+                        |ui| title(ui, &i.name, 15.0),
+                        |ui| {
+                            if ui.button("Ver gráfica").clicked() {
+                                go = Some(Tab::Grafica);
+                            }
+                        },
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(t) = i.temp {
+                            pill(ui, &format!("{t:.0} °C"), temp_color(t));
+                        }
+                        if let Some(u) = i.util {
+                            pill(ui, &format!("Uso {u:.0} %"), if u > 85.0 { ORANGE } else { DIM });
+                        }
+                        if i.mem_total > 0 {
+                            pill(ui, &format!("VRAM {} / {}", fmt_bytes(i.mem_used), fmt_bytes(i.mem_total)), DIM);
+                        }
+                        if let Some(p) = i.power {
+                            pill(ui, &format!("{p:.0} W"), DIM);
+                        }
+                    });
+                });
+            }
 
             // Memoria
             card(ui, |ui| {
@@ -1422,9 +1588,330 @@ fn scan_cli() {
             );
         }
     }
+    if let Some(v) = gpu::detect() {
+        if let Some(i) = gpu::read(v) {
+            let o = |x: Option<f32>| x.map_or("?".to_string(), |v| format!("{v:.0}"));
+            println!("== Gráfica ==");
+            println!(
+                "{}  {}°C  uso {}%  VRAM {}/{}  {} W (límite {} W, rango {}–{})",
+                i.name,
+                o(i.temp),
+                o(i.util),
+                fmt_bytes(i.mem_used),
+                fmt_bytes(i.mem_total),
+                o(i.power),
+                o(i.power_limit),
+                o(i.power_min),
+                o(i.power_max)
+            );
+            for p in gpu::procs(v).iter().take(8) {
+                println!(
+                    "  {:>8}  {}{}",
+                    fmt_bytes(p.vram),
+                    p.name,
+                    if p.closable { "" } else { "  (sistema)" }
+                );
+            }
+        }
+    }
     println!(
         "energía: {:?}  arranque: {:?}",
         services::power_profile(),
         sys::boot_time()
     );
+}
+
+// ───────────────────────── Gráfica ─────────────────────────
+
+fn temp_color(t: f32) -> Color32 {
+    if t >= 83.0 {
+        RED
+    } else if t >= 72.0 {
+        ORANGE
+    } else if t >= 60.0 {
+        YELLOW
+    } else {
+        GREEN
+    }
+}
+
+/// Dato grande con etiqueta, de ancho fijo para que fluya en rejilla.
+fn stat(ui: &mut egui::Ui, w: f32, label: &str, value: &str, sub: &str, col: Color32) {
+    egui::Frame::new()
+        .fill(CARD2.gamma_multiply(0.6))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width(w - 24.0);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(RichText::new(label).color(DIM).size(11.5));
+            ui.label(RichText::new(value).font(bold(19.0)).color(col));
+            if !sub.is_empty() {
+                ui.add(egui::Label::new(RichText::new(sub).color(DIM).size(11.0)).truncate());
+            }
+        });
+}
+
+/// Historial: uso (área azul) y temperatura (línea de color) de los últimos 2 min.
+fn history(ui: &mut egui::Ui, hist: &std::collections::VecDeque<(f32, f32)>) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 90.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(8), CARD2.gamma_multiply(0.5));
+    for k in 1..4 {
+        let y = rect.top() + rect.height() * k as f32 / 4.0;
+        p.line_segment(
+            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+            Stroke::new(1.0, CARD2),
+        );
+    }
+    if hist.len() < 2 {
+        return;
+    }
+    let n = 60.0;
+    let x = |i: usize| rect.right() - (hist.len() - 1 - i) as f32 * rect.width() / (n - 1.0);
+    let y_util = |u: f32| rect.bottom() - (u / 100.0).clamp(0.0, 1.0) * (rect.height() - 6.0) - 3.0;
+    let y_temp =
+        |t: f32| rect.bottom() - ((t - 25.0) / 70.0).clamp(0.0, 1.0) * (rect.height() - 6.0) - 3.0;
+    // Uso: barras finas
+    let bw = (rect.width() / (n - 1.0) - 1.0).max(1.0);
+    for (i, (_, u)) in hist.iter().enumerate() {
+        let top = y_util(*u);
+        let r = egui::Rect::from_min_max(
+            egui::pos2(x(i) - bw / 2.0, top),
+            egui::pos2(x(i) + bw / 2.0, rect.bottom() - 1.0),
+        );
+        p.rect_filled(r, CornerRadius::same(1), BLUE.gamma_multiply(0.45));
+    }
+    // Temperatura: línea
+    let pts: Vec<egui::Pos2> = hist
+        .iter()
+        .enumerate()
+        .map(|(i, (t, _))| egui::pos2(x(i), y_temp(*t)))
+        .collect();
+    let col = temp_color(hist.back().map(|h| h.0).unwrap_or(0.0));
+    p.add(egui::Shape::line(pts, Stroke::new(2.0, col)));
+}
+
+impl App {
+    fn view_gpu(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+        let g = self.m.lock().unwrap();
+        let gs = &g.gpu;
+        let Some(vendor) = gs.vendor else {
+            card(ui, |ui| {
+                if gs.detected {
+                    title(ui, "No encontré una gráfica compatible", 15.0);
+                    desc(ui, "Se admiten NVIDIA (con nvidia-smi) y AMD (amdgpu).");
+                } else {
+                    ui.horizontal(|ui| {
+                        spinner(ui, 18.0);
+                        ui.label("Buscando la gráfica…");
+                    });
+                }
+            });
+            return;
+        };
+        let Some(i) = gs.info.clone() else {
+            ui.horizontal(|ui| {
+                spinner(ui, 18.0);
+                ui.label("Leyendo la gráfica…");
+            });
+            return;
+        };
+        let mut kill_confirm = self.kill_confirm;
+
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            // ── Monitor ──
+            card(ui, |ui| {
+                egui::Sides::new().shrink_left().truncate().show(
+                    ui,
+                    |ui| title(ui, &i.name, 16.0),
+                    |ui| pill(ui, &format!("Driver {}", i.driver), DIM),
+                );
+                ui.add_space(2.0);
+                let cols = ((ui.available_width() + 8.0) / 150.0).floor().clamp(2.0, 4.0);
+                let w = (ui.available_width() - 8.0 * (cols - 1.0)) / cols;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                    if let Some(t) = i.temp {
+                        let s = if t >= 83.0 { "Muy caliente" } else if t >= 72.0 { "Caliente" } else { "Normal" };
+                        stat(ui, w, "Temperatura", &format!("{t:.0} °C"), s, temp_color(t));
+                    }
+                    if let Some(u) = i.util {
+                        stat(ui, w, "Uso", &format!("{u:.0} %"), &i.pstate, TEXT);
+                    }
+                    if i.mem_total > 0 {
+                        let pct = i.mem_used as f32 / i.mem_total as f32 * 100.0;
+                        stat(ui, w, "VRAM", &fmt_bytes(i.mem_used), &format!("de {} ({pct:.0} %)", fmt_bytes(i.mem_total)),
+                            if pct > 90.0 { ORANGE } else { TEXT });
+                    }
+                    if let Some(p) = i.power {
+                        let sub = i.power_limit.map(|l| format!("límite {l:.0} W")).unwrap_or_default();
+                        stat(ui, w, "Consumo", &format!("{p:.0} W"), &sub, TEXT);
+                    }
+                    if let Some(c) = i.clock {
+                        let sub = i.clock_max.map(|m| format!("máx. {m:.0} MHz")).unwrap_or_default();
+                        stat(ui, w, "Reloj", &format!("{c:.0} MHz"), &sub, TEXT);
+                    }
+                    if let Some(f) = i.fan {
+                        let sub = if f < 1.0 { "Parado (modo silencioso)" } else { "" };
+                        stat(ui, w, "Ventilador", &format!("{f:.0} %"), sub, TEXT);
+                    }
+                });
+                ui.add_space(4.0);
+                history(ui, &gs.hist);
+                ui.horizontal_wrapped(|ui| {
+                    dot(ui, BLUE.gamma_multiply(0.7));
+                    ui.label(RichText::new("Uso").color(DIM).size(11.5));
+                    dot(ui, temp_color(i.temp.unwrap_or(0.0)));
+                    ui.label(RichText::new("Temperatura (25–95 °C)").color(DIM).size(11.5));
+                    ui.label(RichText::new("· últimos 2 min").color(DIM).size(11.5));
+                });
+            });
+
+            // ── Límite de potencia (NVIDIA) ──
+            if let (gpu::Vendor::Nvidia, Some(min), Some(max)) = (vendor, i.power_min, i.power_max) {
+                card(ui, |ui| {
+                    egui::Sides::new().shrink_left().truncate().show(
+                        ui,
+                        |ui| title(ui, "Límite de potencia", 14.5),
+                        |ui| {
+                            if gs.busy {
+                                spinner(ui, 18.0);
+                            } else if let Some(l) = i.power_limit {
+                                pill(ui, &format!("{l:.0} W"), BLUE);
+                            }
+                        },
+                    );
+                    if max - min < 1.0 {
+                        desc(ui, "Tu gráfica no permite cambiar el límite de potencia.");
+                        return;
+                    }
+                    desc(ui, "Menos vatios = menos calor y ruido, a cambio de algo menos de rendimiento en juegos y render. En escritorio normal no notarás diferencia.");
+                    if let Some(d) = i.power_default {
+                        desc(ui, &format!("De fábrica: {d:.0} W. Se puede ajustar entre {min:.0} y {max:.0} W."));
+                    }
+                    let (lo, hi) = (min.round() as u32, max.round() as u32);
+                    let mid = (lo + hi) / 2;
+                    let cur = i.power_limit.unwrap_or(max).round() as u32;
+                    let persist = gs.persist_pref;
+                    ui.horizontal_wrapped(|ui| {
+                        for (w, name) in [(lo, "Silencioso"), (mid, "Equilibrado"), (hi, "Máximo")] {
+                            let sel = cur.abs_diff(w) <= 1;
+                            let b = egui::Button::new(
+                                RichText::new(format!("{name} · {w} W")).color(if sel { Color32::WHITE } else { TEXT }),
+                            )
+                            .fill(if sel { BLUE } else { CARD2 });
+                            if ui.add_enabled(!gs.busy, b).clicked() && !sel {
+                                acts.push(Act::GpuPower(w, persist));
+                            }
+                        }
+                    });
+                    ui.separator();
+                    egui::Sides::new().shrink_left().truncate().show(
+                        ui,
+                        |ui| {
+                            let t = match gs.persisted {
+                                Some(w) => format!("Mantener al reiniciar ({w} W)"),
+                                None => "Mantener al reiniciar".to_string(),
+                            };
+                            ui.label(RichText::new(t).color(DIM).size(12.0));
+                        },
+                        |ui| {
+                            if !gs.busy && switch(ui, persist, true) {
+                                acts.push(Act::GpuPower(cur, !persist));
+                            }
+                        },
+                    );
+                });
+            }
+
+            // ── Rendimiento (AMD) ──
+            if vendor == gpu::Vendor::Amd {
+                if let Some(level) = &i.perf_level {
+                    card(ui, |ui| {
+                        title(ui, "Modo de rendimiento", 14.5);
+                        desc(ui, "Automático ajusta la velocidad según la carga. Bajo = menos calor; Alto = máximo siempre.");
+                        ui.horizontal_wrapped(|ui| {
+                            for (id, name) in [("auto", "Automático"), ("low", "Bajo"), ("high", "Alto")] {
+                                let sel = level == id;
+                                let b = egui::Button::new(RichText::new(name).color(if sel { Color32::WHITE } else { TEXT }))
+                                    .fill(if sel { BLUE } else { CARD2 });
+                                if ui.add_enabled(!gs.busy, b).clicked() && !sel {
+                                    acts.push(Act::GpuPerf(id));
+                                }
+                            }
+                        });
+                    });
+                }
+            }
+
+            // ── Procesos ──
+            if vendor == gpu::Vendor::Nvidia {
+                card(ui, |ui| {
+                    egui::Sides::new().shrink_left().truncate().show(
+                        ui,
+                        |ui| title(ui, "Qué está usando la gráfica", 14.5),
+                        |ui| pill(ui, &format!("{} procesos", gs.procs.len()), DIM),
+                    );
+                    desc(ui, "Puedes cerrar tus programas para liberar VRAM. Los del escritorio están protegidos.");
+                    for p in &gs.procs {
+                        egui::Frame::new()
+                            .fill(CARD2.gamma_multiply(0.55))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                egui::Sides::new().shrink_left().truncate().show(
+                                    ui,
+                                    |ui| {
+                                        ui.add(egui::Label::new(RichText::new(&p.name).size(13.0)).truncate());
+                                        if p.compute {
+                                            pill(ui, "Cómputo", PURPLE);
+                                        }
+                                        if !p.closable {
+                                            pill(ui, "Sistema", DIM);
+                                        }
+                                    },
+                                    |ui| {
+                                        if p.closable {
+                                            if kill_confirm == Some(p.pid) {
+                                                if ui.add(egui::Button::new(RichText::new("Sí, cerrar").color(Color32::WHITE)).fill(RED)).clicked() {
+                                                    acts.push(Act::GpuClose(p.pid, p.name.clone()));
+                                                    kill_confirm = None;
+                                                }
+                                                if ui.small_button("No").clicked() {
+                                                    kill_confirm = None;
+                                                }
+                                            } else if ui.small_button("Cerrar").clicked() {
+                                                kill_confirm = Some(p.pid);
+                                            }
+                                        }
+                                        ui.label(RichText::new(fmt_bytes(p.vram)).color(DIM).size(12.0));
+                                    },
+                                );
+                            });
+                        ui.add_space(2.0);
+                    }
+                });
+            }
+
+            // ── Herramientas ──
+            if gs.nvidia_settings || gs.coolercontrol {
+                card(ui, |ui| {
+                    title(ui, "Herramientas", 14.5);
+                    ui.horizontal_wrapped(|ui| {
+                        if gs.nvidia_settings && ui.button("Panel de NVIDIA").clicked() {
+                            acts.push(Act::Open("nvidia-settings"));
+                        }
+                        if gs.coolercontrol && ui.button("Ventiladores (CoolerControl)").clicked() {
+                            acts.push(Act::Open("coolercontrol"));
+                        }
+                    });
+                });
+            }
+        });
+        drop(g);
+        self.kill_confirm = kill_confirm;
+    }
 }
