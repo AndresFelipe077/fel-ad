@@ -167,6 +167,14 @@ cargo build --release
 ./target/release/fel-ad --scan
 ```
 
+### Revisar el diseño (capturas automáticas)
+
+Hay una prueba que renderiza cada pestaña a 400, 720 y 1600 px de ancho con [egui_kittest](https://crates.io/crates/egui_kittest) y guarda las imágenes en `target/capturas/`. Sirve para comprobar que nada se desborda después de cambiar la interfaz. Solo lee el estado del sistema, no pulsa nada:
+
+```bash
+cargo test -p fel-ad --release -- --ignored capturas
+```
+
 ### Íconos
 
 Los diseños están en `assets/icons/*.svg`. Si los cambias, regenera los PNG (necesita Python con Pillow):

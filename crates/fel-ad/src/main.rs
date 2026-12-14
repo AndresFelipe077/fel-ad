@@ -30,6 +30,8 @@ const BLUE: Color32 = Color32::from_rgb(0x0a, 0x84, 0xff);
 const PURPLE: Color32 = Color32::from_rgb(0xbf, 0x5a, 0xf2);
 
 const REFRESH: Duration = Duration::from_secs(5);
+/// Ancho máximo del contenido (px).
+const MAX_W: f32 = 920.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -123,7 +125,7 @@ enum Act {
     GpuPower(u32, bool),
     GpuPerf(&'static str),
     GpuClose(u32, String),
-    Open(&'static str),
+    Open(&'static str, &'static [&'static str]),
 }
 
 struct App {
@@ -160,7 +162,11 @@ fn main() -> eframe::Result {
             .with_min_inner_size([380.0, 420.0]),
         ..Default::default()
     };
-    eframe::run_native("fel-ad", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native(
+        "fel-ad",
+        opts,
+        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))),
+    )
 }
 
 // ───────────────────────── Estilo y piezas visuales ─────────────────────────
@@ -347,9 +353,9 @@ fn primary(text: &str) -> egui::Button<'static> {
 // ───────────────────────── Lógica ─────────────────────────
 
 impl App {
-    fn new(cc: &eframe::CreationContext) -> Self {
-        load_fonts(&cc.egui_ctx);
-        style(&cc.egui_ctx);
+    fn new(ctx: &egui::Context) -> Self {
+        load_fonts(&ctx);
+        style(&ctx);
         let m = Model {
             cleans: clean::defs()
                 .into_iter()
@@ -392,10 +398,11 @@ impl App {
             kill_confirm: None,
             gpu_visible: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
-        app.scan_all(&cc.egui_ctx);
+        app.scan_all(&ctx);
         // Hilo de la gráfica: lectura cada 2 s (procesos solo con la pestaña abierta).
-        let (m, ctx, vis) = (app.m.clone(), cc.egui_ctx.clone(), app.gpu_visible.clone());
+        let (m, c, vis) = (app.m.clone(), ctx.clone(), app.gpu_visible.clone());
         std::thread::spawn(move || {
+            let ctx = c;
             let vendor = gpu::detect();
             {
                 let mut g = m.lock().unwrap();
@@ -436,7 +443,7 @@ impl App {
             }
         });
         // Hilo de refresco: servicios, Docker y memoria cada pocos segundos.
-        let (m, ctx) = (app.m.clone(), cc.egui_ctx.clone());
+        let (m, ctx) = (app.m.clone(), ctx.clone());
         std::thread::spawn(move || {
             let b = sys::boot_time();
             let p = services::power_profile();
@@ -651,8 +658,8 @@ impl App {
                 });
                 g.gpu.procs.retain(|p| p.pid != pid);
             }
-            Act::Open(cmd) => {
-                if let Err(e) = gpu::open(cmd) {
+            Act::Open(cmd, args) => {
+                if let Err(e) = gpu::open(cmd, args) {
                     m.lock().unwrap().toast = Some((e, RED, Instant::now()));
                 }
             }
@@ -756,6 +763,13 @@ fn refresh(m: &Shared) {
 
 impl eframe::App for App {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw(root);
+    }
+}
+
+impl App {
+    /// Dibuja toda la app (separado de eframe para poder renderizarla en pruebas).
+    fn draw(&mut self, root: &mut egui::Ui) {
         let ctx = root.ctx().clone();
         let mut acts: Vec<Act> = vec![];
         egui::Frame::new()
@@ -763,25 +777,34 @@ impl eframe::App for App {
             .inner_margin(16.0)
             .show(root, |ui| {
                 ui.set_min_size(ui.available_size());
-                // Cabecera
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Felpil Admin").font(bold(22.0)));
-                    ui.label(RichText::new("fel-ad").color(DIM).size(12.0));
-                });
-                ui.add_space(8.0);
-                self.tabs(ui);
-                self.gpu_visible.store(
-                    self.tab == Tab::Grafica,
-                    std::sync::atomic::Ordering::Relaxed,
+                // Contenido centrado con ancho máximo: en pantallas anchas no se estira.
+                let full = ui.max_rect();
+                let w = full.width().min(MAX_W);
+                let rect = egui::Rect::from_min_size(
+                    egui::pos2(full.center().x - w / 2.0, full.top()),
+                    egui::vec2(w, full.height()),
                 );
-                ui.add_space(10.0);
-                match self.tab {
-                    Tab::Inicio => self.view_home(ui, &mut acts),
-                    Tab::Servicios => self.view_services(ui, &mut acts),
-                    Tab::Docker => self.view_docker(ui, &mut acts),
-                    Tab::Grafica => self.view_gpu(ui, &mut acts),
-                    Tab::Limpieza => self.view_clean(ui, &mut acts),
-                }
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                    // Cabecera
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Felpil Admin").font(bold(22.0)));
+                        ui.label(RichText::new("fel-ad").color(DIM).size(12.0));
+                    });
+                    ui.add_space(8.0);
+                    self.tabs(ui);
+                    self.gpu_visible.store(
+                        self.tab == Tab::Grafica,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    ui.add_space(10.0);
+                    match self.tab {
+                        Tab::Inicio => self.view_home(ui, &mut acts),
+                        Tab::Servicios => self.view_services(ui, &mut acts),
+                        Tab::Docker => self.view_docker(ui, &mut acts),
+                        Tab::Grafica => self.view_gpu(ui, &mut acts),
+                        Tab::Limpieza => self.view_clean(ui, &mut acts),
+                    }
+                });
             });
         self.toast(&ctx);
         for a in acts {
@@ -791,41 +814,61 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Pestañas segmentadas dibujadas a mano: cada una ocupa exactamente su parte del ancho
+    /// y el texto se adapta (más pequeño o abreviado) para no desbordar nunca.
     fn tabs(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::new()
-            .fill(CARD)
-            .corner_radius(CornerRadius::same(9))
-            .inner_margin(3.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    let has_gpu = self.m.lock().unwrap().gpu.vendor.is_some();
-                    let mut tabs = vec![
-                        (Tab::Inicio, "Inicio"),
-                        (Tab::Servicios, "Servicios"),
-                        (Tab::Docker, "Docker"),
-                    ];
-                    if has_gpu {
-                        tabs.push((Tab::Grafica, "Gráfica"));
-                    }
-                    tabs.push((Tab::Limpieza, "Limpieza"));
-                    let w = (ui.available_width() - 2.0 * (tabs.len() as f32 - 1.0))
-                        / tabs.len() as f32;
-                    for (t, name) in tabs {
-                        let sel = self.tab == t;
-                        let b = egui::Button::new(RichText::new(name).color(if sel {
-                            TEXT
-                        } else {
-                            DIM
-                        }))
-                        .fill(if sel { CARD2 } else { Color32::TRANSPARENT })
-                        .min_size(Vec2::new(w, 28.0));
-                        if ui.add(b).clicked() {
-                            self.tab = t;
-                        }
-                    }
-                });
-            });
+        let has_gpu = self.m.lock().unwrap().gpu.vendor.is_some();
+        let mut tabs: Vec<(Tab, &str, &str)> = vec![
+            (Tab::Inicio, "Inicio", "Inicio"),
+            (Tab::Servicios, "Servicios", "Serv."),
+            (Tab::Docker, "Docker", "Docker"),
+        ];
+        if has_gpu {
+            tabs.push((Tab::Grafica, "Gráfica", "GPU"));
+        }
+        tabs.push((Tab::Limpieza, "Limpieza", "Limpiar"));
+
+        let h = 34.0;
+        let (outer, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
+        ui.painter().rect_filled(outer, CornerRadius::same(9), CARD);
+        let inner = outer.shrink(3.0);
+        let gap = 2.0;
+        let n = tabs.len() as f32;
+        let w = (inner.width() - gap * (n - 1.0)) / n;
+        for (k, (t, long, short)) in tabs.into_iter().enumerate() {
+            let r = egui::Rect::from_min_size(
+                egui::pos2(inner.left() + k as f32 * (w + gap), inner.top()),
+                Vec2::new(w, inner.height()),
+            );
+            let resp = ui.interact(r, ui.scope_id().with(("tab", k)), Sense::click());
+            let sel = self.tab == t;
+            if sel {
+                ui.painter().rect_filled(r, CornerRadius::same(7), CARD2);
+            } else if resp.hovered() {
+                ui.painter()
+                    .rect_filled(r, CornerRadius::same(7), CARD2.gamma_multiply(0.4));
+            }
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                self.tab = t;
+            }
+            // Texto: tamaño normal; si no cabe, más pequeño; si aún no cabe, abreviado.
+            let col = if sel { TEXT } else { DIM };
+            let fit = |text: &str, size: f32| {
+                ui.painter()
+                    .layout_no_wrap(text.to_string(), FontId::proportional(size), col)
+            };
+            let mut g = fit(long, 13.0);
+            for (text, size) in [(long, 12.0), (short, 12.5), (short, 11.0)] {
+                if g.size().x <= w - 8.0 {
+                    break;
+                }
+                g = fit(text, size);
+            }
+            ui.painter().galley(r.center() - g.size() / 2.0, g, col);
+        }
     }
 
     fn toast(&self, ctx: &egui::Context) {
@@ -865,33 +908,42 @@ impl App {
                 title(ui, "Acciones rápidas", 15.0);
                 desc(ui, "Enciende o apaga lo que corre en segundo plano.");
                 ui.add_space(2.0);
-                let chip_w = 178.0f32.min(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                    for (i, s) in g.svcs.iter().enumerate() {
-                        let Some(st) = &s.st else { continue };
-                        if !st.present || matches!(s.def.ctl, services::Ctl::WaitOnline) {
-                            continue;
-                        }
-                        let name = s.def.name.split(" (").next().unwrap_or(s.def.name);
-                        chip(ui, chip_w, name, st.active, s.busy, |on| acts.push(Act::SvcRun(i, on)));
+                // (nombre, encendido, ocupado, índice de servicio o None = todos los contenedores)
+                let mut chips: Vec<(String, bool, bool, Option<usize>)> = vec![];
+                for (i, s) in g.svcs.iter().enumerate() {
+                    let Some(st) = &s.st else { continue };
+                    if !st.present || matches!(s.def.ctl, services::Ctl::WaitOnline) {
+                        continue;
                     }
-                    if g.docker.active {
-                        let all: Vec<docker::Container> = g.docker.groups.iter().flat_map(|g| g.items.clone()).collect();
-                        let any = all.iter().any(|c| c.running);
-                        let busy = g.docker.busy.contains("*");
-                        chip(ui, chip_w, "Contenedores", any, busy, |on| {
-                            let ids = all.iter().filter(|c| c.running != on).map(|c| c.id.clone()).collect();
-                            acts.push(Act::Containers { key: "*".into(), ids, on, label: "Contenedores".into() });
-                        });
+                    let name = s.def.name.split(" (").next().unwrap_or(s.def.name);
+                    chips.push((name.to_string(), st.active, s.busy, Some(i)));
+                }
+                let all: Vec<docker::Container> =
+                    g.docker.groups.iter().flat_map(|g| g.items.clone()).collect();
+                if g.docker.active {
+                    let any = all.iter().any(|c| c.running);
+                    chips.push(("Contenedores".into(), any, g.docker.busy.contains("*"), None));
+                }
+                let mut clicked: Option<(Option<usize>, bool)> = None;
+                grid(ui, &chips, 170.0, 4, |ui, (name, on, busy, id)| {
+                    if let Some(new) = chip(ui, name, *on, *busy) {
+                        clicked = Some((*id, new));
                     }
                 });
+                match clicked {
+                    Some((Some(i), on)) => acts.push(Act::SvcRun(i, on)),
+                    Some((None, on)) => {
+                        let ids = all.iter().filter(|c| c.running != on).map(|c| c.id.clone()).collect();
+                        acts.push(Act::Containers { key: "*".into(), ids, on, label: "Contenedores".into() });
+                    }
+                    None => {}
+                }
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("🎙  Probar audio y cámara").clicked() {
+                    if ui.button("🎤  Probar audio y cámara").clicked() {
                         acts.push(Act::DevCheck);
                     }
-                    if ui.button("🧹  Liberar espacio").clicked() {
+                    if ui.button("🗑  Liberar espacio").clicked() {
                         go = Some(Tab::Limpieza);
                     }
                     if ui.button("🐳  Contenedores").clicked() {
@@ -1073,7 +1125,7 @@ impl App {
                     }
                     desc(ui, s.def.desc);
                     if let Some(e) = &s.error {
-                        ui.label(RichText::new(format!("✕ {e}")).color(RED).size(12.0));
+                        ui.label(RichText::new(format!("✖ {e}")).color(RED).size(12.0));
                     }
                     // Fila 3: arranque
                     if !wait && !s.busy {
@@ -1164,48 +1216,58 @@ impl App {
         let running = all.iter().filter(|c| c.running).count();
         let ram: u64 = all.iter().map(|c| c.mem).sum();
         card(ui, |ui| {
-            egui::Sides::new().shrink_left().truncate().show(
-                ui,
-                |ui| title(ui, &format!("{running} de {} en marcha", all.len()), 15.0),
-                |ui| {
-                    if d.busy.contains("*") {
-                        spinner(ui, 20.0);
+            let heading = format!("{running} de {} en marcha", all.len());
+            // Botones: el destacado (azul) es siempre la acción que tiene sentido ahora.
+            let mut buttons = |ui: &mut egui::Ui| {
+                if d.busy.contains("*") {
+                    spinner(ui, 20.0);
+                    return;
+                }
+                let on_primary = running == 0;
+                let btn = |text: &str, primary_btn: bool| {
+                    if primary_btn {
+                        primary(text)
                     } else {
-                        if ui
-                            .add_enabled(running < all.len(), egui::Button::new("Encender todos"))
-                            .clicked()
-                        {
-                            let ids = all
-                                .iter()
-                                .filter(|c| !c.running)
-                                .map(|c| c.id.clone())
-                                .collect();
-                            acts.push(Act::Containers {
-                                key: "*".into(),
-                                ids,
-                                on: true,
-                                label: "Todos".into(),
-                            });
-                        }
-                        if ui
-                            .add_enabled(running > 0, primary("Apagar todos"))
-                            .clicked()
-                        {
-                            let ids = all
-                                .iter()
-                                .filter(|c| c.running)
-                                .map(|c| c.id.clone())
-                                .collect();
-                            acts.push(Act::Containers {
-                                key: "*".into(),
-                                ids,
-                                on: false,
-                                label: "Todos".into(),
-                            });
-                        }
+                        egui::Button::new(text.to_string())
                     }
-                },
-            );
+                };
+                let mut fire = |on: bool| {
+                    let ids = all
+                        .iter()
+                        .filter(|c| c.running != on)
+                        .map(|c| c.id.clone())
+                        .collect();
+                    acts.push(Act::Containers {
+                        key: "*".into(),
+                        ids,
+                        on,
+                        label: "Todos".into(),
+                    });
+                };
+                if ui
+                    .add_enabled(running < all.len(), btn("Encender todos", on_primary))
+                    .clicked()
+                {
+                    fire(true);
+                }
+                if ui
+                    .add_enabled(running > 0, btn("Apagar todos", !on_primary))
+                    .clicked()
+                {
+                    fire(false);
+                }
+            };
+            if ui.available_width() >= 460.0 {
+                egui::Sides::new().shrink_left().truncate().show(
+                    ui,
+                    |ui| title(ui, &heading, 15.0),
+                    |ui| buttons(ui),
+                );
+            } else {
+                // Estrecho: título arriba y botones debajo.
+                title(ui, &heading, 15.0);
+                ui.horizontal_wrapped(|ui| buttons(ui));
+            }
             ui.horizontal_wrapped(|ui| {
                 pill(
                     ui,
@@ -1215,7 +1277,7 @@ impl App {
                 pill(ui, &format!("{} grupos", d.groups.len()), DIM);
             });
             if let Some(e) = &d.error {
-                ui.label(RichText::new(format!("✕ {e}")).color(RED).size(12.0));
+                ui.label(RichText::new(format!("✖ {e}")).color(RED).size(12.0));
             }
         });
 
@@ -1232,8 +1294,7 @@ impl App {
                             ui,
                             |ui| {
                                 if !single {
-                                    let arrow = if open { "▾" } else { "▸" };
-                                    if ui.add(egui::Button::new(arrow).frame(false)).clicked() {
+                                    if chevron(ui, open).clicked() {
                                         toggle_expand = Some(grp.key.clone());
                                     }
                                 }
@@ -1501,13 +1562,13 @@ impl App {
                         match &r.job {
                             Job::Done(f) => {
                                 ui.label(
-                                    RichText::new(format!("✓ {} liberados", fmt_bytes(*f)))
+                                    RichText::new(format!("✔ {} liberados", fmt_bytes(*f)))
                                         .color(GREEN)
                                         .size(12.0),
                                 );
                             }
                             Job::Failed(e) => {
-                                ui.label(RichText::new(format!("✕ {e}")).color(RED).size(12.0));
+                                ui.label(RichText::new(format!("✖ {e}")).color(RED).size(12.0));
                             }
                             _ => {}
                         }
@@ -1518,20 +1579,14 @@ impl App {
 }
 
 /// Ficha de acción rápida: nombre + interruptor, ancho fijo para que fluya en rejilla.
-fn chip(
-    ui: &mut egui::Ui,
-    w: f32,
-    name: &str,
-    on: bool,
-    busy: bool,
-    mut on_click: impl FnMut(bool),
-) {
+fn chip(ui: &mut egui::Ui, name: &str, on: bool, busy: bool) -> Option<bool> {
+    let mut res = None;
     egui::Frame::new()
         .fill(CARD2.gamma_multiply(0.6))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.set_width(w - 20.0);
+            ui.set_width(ui.available_width());
             egui::Sides::new().shrink_left().truncate().show(
                 ui,
                 |ui| {
@@ -1542,11 +1597,38 @@ fn chip(
                     if busy {
                         spinner(ui, 16.0);
                     } else if switch(ui, on, true) {
-                        on_click(!on);
+                        res = Some(!on);
                     }
                 },
             );
         });
+    res
+}
+
+/// Rejilla responsive: columnas iguales según el ancho disponible (nunca se desborda).
+fn grid<T>(
+    ui: &mut egui::Ui,
+    items: &[T],
+    min_w: f32,
+    max_cols: usize,
+    mut cell: impl FnMut(&mut egui::Ui, &T),
+) {
+    if items.is_empty() {
+        return;
+    }
+    let gap = 8.0;
+    let fit = ((ui.available_width() + gap) / (min_w + gap)).floor() as usize;
+    let cols = fit.clamp(1, max_cols.min(items.len()));
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
+        for row in items.chunks(cols) {
+            ui.columns(cols, |cs| {
+                for (c, it) in cs.iter_mut().zip(row) {
+                    cell(c, it);
+                }
+            });
+        }
+    });
 }
 
 /// Solo lectura: imprime lo que se puede limpiar y el estado de los servicios.
@@ -1636,19 +1718,25 @@ fn temp_color(t: f32) -> Color32 {
 }
 
 /// Dato grande con etiqueta, de ancho fijo para que fluya en rejilla.
-fn stat(ui: &mut egui::Ui, w: f32, label: &str, value: &str, sub: &str, col: Color32) {
+fn stat(ui: &mut egui::Ui, label: &str, value: &str, sub: &str, col: Color32) {
     egui::Frame::new()
         .fill(CARD2.gamma_multiply(0.6))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::symmetric(12, 9))
         .show(ui, |ui| {
-            ui.set_width(w - 24.0);
+            ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 1.0;
             ui.label(RichText::new(label).color(DIM).size(11.5));
             ui.label(RichText::new(value).font(bold(19.0)).color(col));
-            if !sub.is_empty() {
-                ui.add(egui::Label::new(RichText::new(sub).color(DIM).size(11.0)).truncate());
-            }
+            // Siempre una línea (aunque vacía) para que todas las fichas midan igual.
+            ui.add(
+                egui::Label::new(
+                    RichText::new(if sub.is_empty() { " " } else { sub })
+                        .color(DIM)
+                        .size(11.0),
+                )
+                .truncate(),
+            );
         });
 }
 
@@ -1669,7 +1757,10 @@ fn history(ui: &mut egui::Ui, hist: &std::collections::VecDeque<(f32, f32)>) {
         return;
     }
     let n = 60.0;
-    let x = |i: usize| rect.right() - (hist.len() - 1 - i) as f32 * rect.width() / (n - 1.0);
+    let bw0 = (rect.width() / (n - 1.0) - 1.0).max(1.0);
+    // Margen de media barra a cada lado para que nada asome fuera del recuadro.
+    let span = rect.width() - bw0;
+    let x = |i: usize| rect.right() - bw0 / 2.0 - (hist.len() - 1 - i) as f32 * span / (n - 1.0);
     let y_util = |u: f32| rect.bottom() - (u / 100.0).clamp(0.0, 1.0) * (rect.height() - 6.0) - 3.0;
     let y_temp =
         |t: f32| rect.bottom() - ((t - 25.0) / 70.0).clamp(0.0, 1.0) * (rect.height() - 6.0) - 3.0;
@@ -1729,35 +1820,32 @@ impl App {
                     |ui| pill(ui, &format!("Driver {}", i.driver), DIM),
                 );
                 ui.add_space(2.0);
-                let cols = ((ui.available_width() + 8.0) / 150.0).floor().clamp(2.0, 4.0);
-                let w = (ui.available_width() - 8.0 * (cols - 1.0)) / cols;
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                    if let Some(t) = i.temp {
-                        let s = if t >= 83.0 { "Muy caliente" } else if t >= 72.0 { "Caliente" } else { "Normal" };
-                        stat(ui, w, "Temperatura", &format!("{t:.0} °C"), s, temp_color(t));
-                    }
-                    if let Some(u) = i.util {
-                        stat(ui, w, "Uso", &format!("{u:.0} %"), &i.pstate, TEXT);
-                    }
-                    if i.mem_total > 0 {
-                        let pct = i.mem_used as f32 / i.mem_total as f32 * 100.0;
-                        stat(ui, w, "VRAM", &fmt_bytes(i.mem_used), &format!("de {} ({pct:.0} %)", fmt_bytes(i.mem_total)),
-                            if pct > 90.0 { ORANGE } else { TEXT });
-                    }
-                    if let Some(p) = i.power {
-                        let sub = i.power_limit.map(|l| format!("límite {l:.0} W")).unwrap_or_default();
-                        stat(ui, w, "Consumo", &format!("{p:.0} W"), &sub, TEXT);
-                    }
-                    if let Some(c) = i.clock {
-                        let sub = i.clock_max.map(|m| format!("máx. {m:.0} MHz")).unwrap_or_default();
-                        stat(ui, w, "Reloj", &format!("{c:.0} MHz"), &sub, TEXT);
-                    }
-                    if let Some(f) = i.fan {
-                        let sub = if f < 1.0 { "Parado (modo silencioso)" } else { "" };
-                        stat(ui, w, "Ventilador", &format!("{f:.0} %"), sub, TEXT);
-                    }
-                });
+                let mut stats: Vec<(&str, String, String, Color32)> = vec![];
+                if let Some(t) = i.temp {
+                    let st = if t >= 83.0 { "Muy caliente" } else if t >= 72.0 { "Caliente" } else { "Normal" };
+                    stats.push(("Temperatura", format!("{t:.0} °C"), st.into(), temp_color(t)));
+                }
+                if let Some(u) = i.util {
+                    stats.push(("Uso", format!("{u:.0} %"), format!("Estado {}", i.pstate), TEXT));
+                }
+                if i.mem_total > 0 {
+                    let pct = i.mem_used as f32 / i.mem_total as f32 * 100.0;
+                    stats.push(("VRAM", fmt_bytes(i.mem_used), format!("de {} ({pct:.0} %)", fmt_bytes(i.mem_total)),
+                        if pct > 90.0 { ORANGE } else { TEXT }));
+                }
+                if let Some(p) = i.power {
+                    let sub = i.power_limit.map(|l| format!("límite {l:.0} W")).unwrap_or_default();
+                    stats.push(("Consumo", format!("{p:.0} W"), sub, TEXT));
+                }
+                if let Some(c) = i.clock {
+                    let sub = i.clock_max.map(|m| format!("máx. {m:.0} MHz")).unwrap_or_default();
+                    stats.push(("Reloj", format!("{c:.0} MHz"), sub, TEXT));
+                }
+                if let Some(f) = i.fan {
+                    let sub = if f < 1.0 { "Parado (silencioso)" } else { "" };
+                    stats.push(("Ventilador", format!("{f:.0} %"), sub.into(), TEXT));
+                }
+                grid(ui, &stats, 140.0, 3, |ui, (l, v, sub, col)| stat(ui, l, v, sub, *col));
                 ui.add_space(4.0);
                 history(ui, &gs.hist);
                 ui.horizontal_wrapped(|ui| {
@@ -1902,10 +1990,11 @@ impl App {
                     title(ui, "Herramientas", 14.5);
                     ui.horizontal_wrapped(|ui| {
                         if gs.nvidia_settings && ui.button("Panel de NVIDIA").clicked() {
-                            acts.push(Act::Open("nvidia-settings"));
+                            acts.push(Act::Open("nvidia-settings", &[]));
                         }
                         if gs.coolercontrol && ui.button("Ventiladores (CoolerControl)").clicked() {
-                            acts.push(Act::Open("coolercontrol"));
+                            // Qt WebEngine se dibuja en blanco con NVIDIA + Wayland si usa la GPU.
+                            acts.push(Act::Open("coolercontrol", &["--disable-gpu"]));
                         }
                     });
                 });
@@ -1914,4 +2003,80 @@ impl App {
         drop(g);
         self.kill_confirm = kill_confirm;
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::Harness;
+
+    /// Renderiza cada pestaña a varios anchos en target/capturas/*.png para revisar el
+    /// diseño responsive. Lee el sistema real (solo lectura) y usa la GPU:
+    ///     cargo test -p fel-ad --release -- --ignored capturas
+    #[test]
+    #[ignore]
+    fn capturas() {
+        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/capturas");
+        std::fs::create_dir_all(&out).unwrap();
+        let tabs = [
+            (Tab::Inicio, "inicio"),
+            (Tab::Servicios, "servicios"),
+            (Tab::Docker, "docker"),
+            (Tab::Grafica, "grafica"),
+            (Tab::Limpieza, "limpieza"),
+        ];
+        for (w, h) in [(400.0, 860.0), (720.0, 860.0), (1600.0, 900.0)] {
+            for (tab, name) in tabs {
+                let mut app: Option<App> = None;
+                let mut harness = Harness::builder()
+                    .with_size(egui::vec2(w, h))
+                    .wgpu()
+                    .build_ui(|ui| {
+                        let app = app.get_or_insert_with(|| {
+                            let mut a = App::new(ui.ctx());
+                            a.tab = tab;
+                            a
+                        });
+                        app.draw(ui);
+                    });
+                // Dar tiempo a los hilos de fondo para leer servicios, Docker y GPU.
+                for _ in 0..45 {
+                    harness.step();
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let img = harness.render().expect("render");
+                img.save(out.join(format!("{name}-{}.png", w as u32)))
+                    .unwrap();
+            }
+        }
+    }
+}
+
+/// Flecha de desplegar dibujada a mano (no depende de que la fuente tenga ▸/▾).
+fn chevron(ui: &mut egui::Ui, open: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+    let c = rect.center();
+    let s = 4.0;
+    let col = if resp.hovered() { TEXT } else { DIM };
+    let pts = if open {
+        [
+            c + Vec2::new(-s, -s * 0.5),
+            c + Vec2::new(0.0, s * 0.5),
+            c + Vec2::new(s, -s * 0.5),
+        ]
+    } else {
+        [
+            c + Vec2::new(-s * 0.5, -s),
+            c + Vec2::new(s * 0.5, 0.0),
+            c + Vec2::new(-s * 0.5, s),
+        ]
+    };
+    ui.painter()
+        .line_segment([pts[0], pts[1]], Stroke::new(1.8, col));
+    ui.painter()
+        .line_segment([pts[1], pts[2]], Stroke::new(1.8, col));
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }

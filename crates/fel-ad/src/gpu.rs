@@ -325,8 +325,9 @@ pub fn tool(cmd: &str) -> bool {
     sys::has(cmd)
 }
 
-pub fn open(cmd: &str) -> Result<(), String> {
+pub fn open(cmd: &str, args: &[&str]) -> Result<(), String> {
     std::process::Command::new(cmd)
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

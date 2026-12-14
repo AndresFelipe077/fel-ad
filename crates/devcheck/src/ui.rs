@@ -220,7 +220,7 @@ impl App {
             .into_iter()
             .map(|t| {
                 let (icon, title) = match &t {
-                    Target::Source(n) => ("🎙", short(n)),
+                    Target::Source(n) => ("🎤", short(n)),
                     Target::Sink(n) => ("🔊", short(n)),
                     Target::Video(p) => ("📷", p.clone()),
                 };
@@ -418,7 +418,7 @@ fn test_source(
                 checks.push(err("Captura apagada en el hardware"));
                 actions.push(Action::FixGain(card, g.clone()));
             } else if g.pct() == 0 {
-                checks.push(err("Ganancia de hardware en 0 % → no se grabará nada"));
+                checks.push(err("Ganancia de hardware en 0 %: no se grabará nada"));
                 actions.push(Action::FixGain(card, g.clone()));
             } else if g.pct() < 40 {
                 checks.push(warn(format!("Ganancia de hardware baja ({} %)", g.pct())));
