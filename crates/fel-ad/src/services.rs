@@ -297,7 +297,18 @@ pub fn power_profile() -> Option<String> {
 
 pub fn set_power_profile(p: &str) -> Result<(), String> {
     if sys::has("system76-power") {
-        return sys::run_ok("system76-power", &["profile", p]);
+        return match sys::run_ok("system76-power", &["profile", p]) {
+            // system76-power también intenta ahorrar energía en los puertos SATA, y algunos
+            // chipsets (p. ej. AMD serie 400) rechazan ese ajuste en los puertos vacíos. Ese
+            // paso es secundario: si el perfil quedó aplicado, no es un fallo.
+            Err(e)
+                if e.contains("link time power management")
+                    && power_profile().as_deref() == Some(p) =>
+            {
+                Ok(())
+            }
+            r => r,
+        };
     }
     let p = if p == "battery" { "power-saver" } else { p };
     sys::run_ok("powerprofilesctl", &["set", p])
