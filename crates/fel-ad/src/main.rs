@@ -123,6 +123,8 @@ type Shared = Arc<Mutex<Model>>;
 /// Todo lo que la interfaz puede pedir.
 enum Act {
     SvcRun(usize, bool),
+    /// Encender/apagar de golpe todo lo de «Acciones rápidas».
+    AllRun(bool),
     SvcBoot(usize, bool),
     Containers {
         key: String,
@@ -573,6 +575,82 @@ impl App {
                     g.toast = Some((msg, if res.is_ok() { GREEN } else { RED }, Instant::now()));
                     g.svcs[i].error = res.err();
                     drop(g);
+                    refresh(&m);
+                    ctx2.request_repaint();
+                });
+            }
+            Act::AllRun(on) => {
+                // Qué cambiar: servicios en el estado contrario y, si Docker está
+                // encendido, sus contenedores.
+                let (idx, defs, ids) = {
+                    let mut g = m.lock().unwrap();
+                    let idx: Vec<usize> = g
+                        .svcs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| {
+                            !s.busy
+                                && !matches!(s.def.ctl, services::Ctl::WaitOnline)
+                                && s.st
+                                    .as_ref()
+                                    .is_some_and(|st| st.present && st.active != on)
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    let defs: Vec<services::Def> =
+                        idx.iter().map(|&i| g.svcs[i].def.clone()).collect();
+                    for &i in &idx {
+                        g.svcs[i].busy = true;
+                        g.svcs[i].error = None;
+                    }
+                    let ids: Vec<String> = if g.docker.active {
+                        g.docker
+                            .groups
+                            .iter()
+                            .flat_map(|g| &g.items)
+                            .filter(|c| c.running != on)
+                            .map(|c| c.id.clone())
+                            .collect()
+                    } else {
+                        vec![]
+                    };
+                    if !ids.is_empty() {
+                        g.docker.busy.insert("*".into());
+                    }
+                    (idx, defs, ids)
+                };
+                std::thread::spawn(move || {
+                    let ctr = |ids: &[String]| {
+                        if on {
+                            docker::start(ids)
+                        } else {
+                            docker::stop(ids)
+                        }
+                    };
+                    // Al apagar, primero los contenedores (con calma) y luego el motor;
+                    // al encender, primero el motor y luego los contenedores.
+                    let res = if on {
+                        services::set_running_many(&defs, true).and_then(|_| ctr(&ids))
+                    } else {
+                        ctr(&ids).and_then(|_| services::set_running_many(&defs, false))
+                    };
+                    let sts: Vec<services::State> = defs.iter().map(services::read).collect();
+                    {
+                        let mut g = m.lock().unwrap();
+                        for (&i, st) in idx.iter().zip(sts) {
+                            g.svcs[i].st = Some(st);
+                            g.svcs[i].busy = false;
+                        }
+                        g.docker.busy.remove("*");
+                        g.toast = Some(match &res {
+                            Ok(_) if idx.is_empty() && ids.is_empty() => {
+                                ("No había nada que cambiar".into(), DIM, Instant::now())
+                            }
+                            Ok(_) if on => ("Todo encendido".into(), GREEN, Instant::now()),
+                            Ok(_) => ("Todo apagado".into(), GREEN, Instant::now()),
+                            Err(e) => (e.clone(), RED, Instant::now()),
+                        });
+                    }
                     refresh(&m);
                     ctx2.request_repaint();
                 });
@@ -1050,6 +1128,15 @@ impl App {
                 if g.docker.active {
                     let any = all.iter().any(|c| c.running);
                     chips.push(("Contenedores".into(), any, g.docker.busy.contains("*"), None));
+                }
+                // Interruptor maestro: encendido si hay algo encendido; al quitarlo apaga todo.
+                if chips.len() > 1 {
+                    let on_n = chips.iter().filter(|c| c.1).count();
+                    let busy = chips.iter().any(|c| c.2);
+                    if let Some(new) = master_chip(ui, on_n, chips.len(), busy) {
+                        acts.push(Act::AllRun(new));
+                    }
+                    ui.add_space(2.0);
                 }
                 let mut clicked: Option<(Option<usize>, bool)> = None;
                 grid(ui, &chips, 170.0, 4, |ui, (name, on, busy, id)| {
@@ -1722,6 +1809,41 @@ fn chip(ui: &mut egui::Ui, name: &str, on: bool, busy: bool) -> Option<bool> {
                     if busy {
                         spinner(ui, 16.0);
                     } else if switch(ui, on, true) {
+                        res = Some(!on);
+                    }
+                },
+            );
+        });
+    res
+}
+
+/// Ficha «Apagar todo» de Acciones rápidas: ocupa todo el ancho, encima de las demás.
+/// Devuelve Some(false) para apagar todo o Some(true) para encender todo.
+fn master_chip(ui: &mut egui::Ui, on_n: usize, total: usize, busy: bool) -> Option<bool> {
+    let on = on_n > 0;
+    let mut res = None;
+    egui::Frame::new()
+        .fill(CARD2.gamma_multiply(0.9))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::Sides::new().shrink_left().truncate().show(
+                ui,
+                |ui| {
+                    let name = if on { "Apagar todo" } else { "Encender todo" };
+                    ui.add(egui::Label::new(RichText::new(name).font(bold(13.5))).truncate());
+                    let info = if on {
+                        format!("{on_n} de {total} encendidos")
+                    } else {
+                        "Todo apagado".into()
+                    };
+                    ui.add(egui::Label::new(RichText::new(info).color(DIM).size(12.0)).truncate());
+                },
+                |ui| {
+                    if busy {
+                        spinner(ui, 18.0);
+                    } else if switch(ui, on, false) {
                         res = Some(!on);
                     }
                 },

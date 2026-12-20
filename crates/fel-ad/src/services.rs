@@ -182,21 +182,29 @@ fn unit_ctl(verb: &str, units: &[&str]) -> Result<(), String> {
     sys::as_root(&format!("systemctl {verb} {}", units.join(" ")))
 }
 
+/// Unidades systemd que hay que encender/apagar para un servicio.
+fn run_units(d: &Def) -> Vec<&'static str> {
+    match d.ctl {
+        Ctl::Systemd(u) | Ctl::Snap(_, u) => vec![u],
+        // Parar también el socket: si no, cualquier `docker …` lo reencendería.
+        Ctl::Docker => vec!["docker.socket", "docker.service"],
+        Ctl::WaitOnline => vec![],
+    }
+}
+
 /// Encender/apagar ahora.
 pub fn set_running(d: &Def, on: bool) -> Result<(), String> {
-    let verb = if on { "start" } else { "stop" };
-    match d.ctl {
-        Ctl::Systemd(u) | Ctl::Snap(_, u) => unit_ctl(verb, &[u]),
-        Ctl::Docker => {
-            if on {
-                unit_ctl("start", &["docker.socket", "docker.service"])
-            } else {
-                // Parar también el socket: si no, cualquier `docker …` lo reencendería.
-                unit_ctl("stop", &["docker.socket", "docker.service"])
-            }
-        }
-        Ctl::WaitOnline => Ok(()),
+    set_running_many(std::slice::from_ref(d), on)
+}
+
+/// Encender/apagar varios servicios a la vez, con una sola orden
+/// (como mucho una contraseña).
+pub fn set_running_many(defs: &[Def], on: bool) -> Result<(), String> {
+    let units: Vec<&str> = defs.iter().flat_map(run_units).collect();
+    if units.is_empty() {
+        return Ok(());
     }
+    unit_ctl(if on { "start" } else { "stop" }, &units)
 }
 
 /// Activar/desactivar en el arranque.
@@ -310,4 +318,30 @@ pub fn set_power_profile(p: &str) -> Result<(), String> {
     }
     let p = if p == "battery" { "power-saver" } else { p };
     sys::run_ok("powerprofilesctl", &["set", p])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unidades_para_encender_varios() {
+        let d = defs();
+        let pick = |n: &str| d.iter().find(|x| x.name.starts_with(n)).unwrap().clone();
+        let units: Vec<&str> = [pick("Docker"), pick("MySQL"), pick("Whisper")]
+            .iter()
+            .flat_map(run_units)
+            .collect();
+        assert_eq!(
+            units,
+            [
+                "docker.socket",
+                "docker.service",
+                "mysql.service",
+                "snap.whisper-stt.whisper-stt.service"
+            ]
+        );
+        let wait: Vec<Def> = d.into_iter().filter(|x| x.ctl == Ctl::WaitOnline).collect();
+        assert!(wait.iter().flat_map(run_units).next().is_none());
+    }
 }

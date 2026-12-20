@@ -20,7 +20,7 @@ Ligero, nativo (egui + OpenGL), sin Electron y con un diseño oscuro tipo macOS.
 
 | Pestaña | Qué hace |
 |---|---|
-| **Inicio** | **Salud del sistema**: servicios o programas de inicio de sesión que fallan (con la explicación en español y arreglo de un clic), discos casi llenos o con problemas, procesador demasiado caliente y reinicios pendientes. Acciones rápidas (interruptores para encender/apagar Whisper, MySQL, Docker, todos los contenedores…), uso de RAM y disco, tiempo de arranque y qué se puede mejorar. |
+| **Inicio** | **Salud del sistema**: servicios o programas de inicio de sesión que fallan (con la explicación en español y arreglo de un clic), discos casi llenos o con problemas, procesador demasiado caliente y reinicios pendientes. Acciones rápidas (interruptor «Apagar todo» / «Encender todo» y uno por cada cosa: Whisper, MySQL, Docker, todos los contenedores…), uso de RAM y disco, tiempo de arranque y qué se puede mejorar. |
 | **Servicios** | Cada servicio con su interruptor **Encendido/Apagado** (ahora mismo) y otro de **Iniciar con el sistema**. Perfil de energía (Ahorro / Equilibrado / Rendimiento). |
 | **Gráfica** | Aparece si tienes NVIDIA o AMD. Monitor en vivo (temperatura, uso, VRAM, consumo, reloj, ventilador) con historial de 2 min, **límite de potencia** (Silencioso / Equilibrado / Máximo, opcionalmente permanente), procesos que usan la gráfica con botón para **cerrar los tuyos**, y accesos al panel de NVIDIA y a CoolerControl. |
 | **Hardware** | Procesador (temperatura, uso, frecuencia, modo) con historial de 2 min, sensores de la placa base y ventiladores, y cada disco con su temperatura, velocidad de lectura/escritura y qué contiene. **Revisar salud** lee el autodiagnóstico SMART de todos los discos (vida útil usada, total escrito, horas encendido, sectores dañados) con una sola contraseña. |
@@ -90,6 +90,7 @@ Ejemplos:
 
 - **Apagar Whisper y luego encenderlo**: *Inicio → Acciones rápidas →* interruptor de Whisper. O en *Servicios*, que además permite decidir si arranca con el sistema.
 - **Apagar un proyecto de Supabase entero**: *Docker →* interruptor del grupo. Para uno solo, despliega el grupo (▸) y usa el interruptor del contenedor.
+- **Apagar todo lo que corre en segundo plano de golpe**: *Inicio → Acciones rápidas →* «Apagar todo». Apaga primero los contenedores y luego los servicios, en una sola orden (como mucho una contraseña). Con todo apagado, el mismo interruptor pasa a «Encender todo».
 - **Apagar todos los contenedores de golpe**: *Docker → Apagar todos* (o el interruptor «Contenedores» en Inicio).
 - **Arrancar el PC más rápido**: *Servicios → Docker (motor) →* «Arranque: bajo demanda». Docker arrancará solo la primera vez que lo uses (`docker ps`, `supabase start`…). También puedes desactivar «Esperar a la red al arrancar».
 - **Bajar el calor y ruido de la gráfica**: *Gráfica → Límite de potencia → Silencioso*. Activa «Mantener al reiniciar» para que se aplique siempre (crea `fel-ad-gpu-power.service`; se quita al volver a desactivarlo).
