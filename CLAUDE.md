@@ -44,7 +44,7 @@ cargo test -p fel-ad --release -- --ignored capturas    # capturas a 400/720/160
 - Todo lo que muestra la interfaz debería verse también en `fel-ad --scan` (sirve para comprobar datos reales sin ventana).
 
 ### Seguridad y sistema del usuario
-- Permisos de administrador **solo con `pkexec` y comandos fijos** (`sys::as_root`, `sys::as_root_output`), y agrupados para pedir **una sola contraseña**. Nunca `sudo` desde la app.
+- Permisos de administrador **solo con `pkexec` y comandos fijos** (`sys::as_root`, `sys::as_root_output`), y agrupados para pedir **una sola contraseña**. Nunca `sudo` desde la app. Para servicios del sistema usa `services::unit_ctl` (todas las unidades en un `pkexec`): llamar a `systemctl` del usuario sin la regla «sin contraseña» abre en COSMIC **una ventana de contraseña por unidad**, aunque lleve `--no-ask-password`.
 - Nada destructivo por defecto: confirmación para cerrar procesos, nunca borrar volúmenes de Docker, no vaciar la caché de RAM, no tocar kernels ni paquetes, nada de overclock.
 - Desde «Salud del sistema» **no se desactivan servicios del sistema** (solo reintentar u ocultar aviso). Desactivar solo para cosas del usuario y siempre reversible (`Hidden=true` en `~/.config/autostart`).
 - Si Docker está en modo «bajo demanda» y apagado, **no llames a `docker`** (lo despertaría): consulta `docker::daemon_active()` antes.

@@ -90,7 +90,7 @@ Ejemplos:
 
 - **Apagar Whisper y luego encenderlo**: *Inicio → Acciones rápidas →* interruptor de Whisper. O en *Servicios*, que además permite decidir si arranca con el sistema.
 - **Apagar un proyecto de Supabase entero**: *Docker →* interruptor del grupo. Para uno solo, despliega el grupo (▸) y usa el interruptor del contenedor.
-- **Apagar todo lo que corre en segundo plano de golpe**: *Inicio → Acciones rápidas →* «Apagar todo». Apaga primero los contenedores y luego los servicios, en una sola orden (como mucho una contraseña). Con todo apagado, el mismo interruptor pasa a «Encender todo».
+- **Apagar todo lo que corre en segundo plano de golpe**: *Inicio → Acciones rápidas →* «Apagar todo». Apaga primero los contenedores y luego los servicios, con **una sola contraseña** para todos (un único `pkexec`), nunca una ventana por servicio. Con todo apagado, el mismo interruptor pasa a «Encender todo».
 - **Apagar todos los contenedores de golpe**: *Docker → Apagar todos* (o el interruptor «Contenedores» en Inicio).
 - **Arrancar el PC más rápido**: *Servicios → Docker (motor) →* «Arranque: bajo demanda». Docker arrancará solo la primera vez que lo uses (`docker ps`, `supabase start`…). También puedes desactivar «Esperar a la red al arrancar».
 - **Bajar el calor y ruido de la gráfica**: *Gráfica → Límite de potencia → Silencioso*. Activa «Mantener al reiniciar» para que se aplique siempre (crea `fel-ad-gpu-power.service`; se quita al volver a desactivarlo).
@@ -101,7 +101,7 @@ Ejemplos:
 
 #### Contraseñas
 
-Encender o apagar un servicio del sistema requiere permisos de administrador, así que por defecto se te pide la contraseña (diálogo gráfico de polkit). Para no tener que escribirla cada vez, activa en *Servicios* **«Encender y apagar sin contraseña»**. Esto instala `/etc/polkit-1/rules.d/49-fel-ad.rules`, que permite **solo a tu usuario, en tu sesión local**, hacer `start`/`stop`/`restart` de **solo los servicios de la lista**. Cambiar qué arranca con el sistema sigue pidiendo la contraseña. Se quita desde el mismo interruptor.
+Encender o apagar un servicio del sistema requiere permisos de administrador, así que por defecto se te pide la contraseña (diálogo gráfico de polkit). Para no tener que escribirla cada vez, activa en *Servicios* **«Encender y apagar sin contraseña»**. Esto instala `/etc/polkit-1/rules.d/49-fel-ad.rules` (y la marca `/etc/fel-ad/sin-contrasena`, para que la app sepa que está puesta), que permite **solo a tu usuario, en tu sesión local**, hacer `start`/`stop`/`restart` de **solo los servicios de la lista**. Cambiar qué arranca con el sistema sigue pidiendo la contraseña. Se quita desde el mismo interruptor. Sin la regla, cada acción pide la contraseña una sola vez, aunque afecte a varios servicios.
 
 Los contenedores de Docker no piden contraseña si tu usuario está en el grupo `docker`.
 

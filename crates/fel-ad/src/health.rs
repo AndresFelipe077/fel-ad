@@ -288,16 +288,8 @@ fn systemctl(user: bool, a: &[&str]) -> Result<(), String> {
         args.extend_from_slice(a);
         return sys::run_ok("systemctl", &args);
     }
-    let mut args = vec!["--no-ask-password"];
-    args.extend_from_slice(a);
-    if sys::run_ok("systemctl", &args).is_ok() {
-        return Ok(());
-    }
-    let quoted: Vec<String> = a
-        .iter()
-        .map(|x| format!("'{}'", x.replace('\'', "")))
-        .collect();
-    sys::as_root(&format!("systemctl {}", quoted.join(" ")))
+    // Una sola contraseña (pkexec), salvo que la regla «sin contraseña» cubra la unidad.
+    crate::services::unit_ctl(a[0], &a[1..])
 }
 
 /// Aplica un arreglo. Devuelve el mensaje para el usuario.

@@ -171,15 +171,42 @@ pub fn read(d: &Def) -> State {
     }
 }
 
-/// systemctl start/stop: sin contraseña si la regla de polkit está instalada;
-/// si no, una única petición vía pkexec.
-fn unit_ctl(verb: &str, units: &[&str]) -> Result<(), String> {
-    let mut args = vec!["--no-ask-password", verb];
-    args.extend_from_slice(units);
-    if sys::run_ok("systemctl", &args).is_ok() {
+/// systemctl start/stop/restart de unidades del sistema, pidiendo la contraseña
+/// **una sola vez** para todas.
+///
+/// Solo se llama a `systemctl` directamente si la regla «sin contraseña» está
+/// instalada y cubre todas las unidades: si no, en COSMIC `systemctl` abre una
+/// ventana de contraseña **por cada unidad** (incluso con `--no-ask-password`).
+/// En ese caso va todo junto en un único `pkexec`.
+pub fn unit_ctl(verb: &str, units: &[&str]) -> Result<(), String> {
+    if units.is_empty() {
         return Ok(());
     }
-    sys::as_root(&format!("systemctl {verb} {}", units.join(" ")))
+    if direct_ok(verb, units, nopass_installed()) {
+        let mut args = vec!["--no-ask-password", verb];
+        args.extend_from_slice(units);
+        if sys::run_ok("systemctl", &args).is_ok() {
+            return Ok(());
+        }
+    }
+    sys::as_root(&root_script(verb, units))
+}
+
+/// ¿Se puede llamar a `systemctl` sin que pida contraseña?
+fn direct_ok(verb: &str, list: &[&str], nopass: bool) -> bool {
+    let covered = units();
+    nopass
+        && matches!(verb, "start" | "stop" | "restart")
+        && list.iter().all(|u| covered.contains(u))
+}
+
+/// Orden para `pkexec`: todas las unidades en un solo `systemctl`, entre comillas.
+fn root_script(verb: &str, units: &[&str]) -> String {
+    let quoted: Vec<String> = units
+        .iter()
+        .map(|u| format!("'{}'", u.replace('\'', "")))
+        .collect();
+    format!("systemctl {verb} {}", quoted.join(" "))
 }
 
 /// Unidades systemd que hay que encender/apagar para un servicio.
@@ -237,9 +264,12 @@ pub fn set_boot(d: &Def, on: bool) -> Result<(), String> {
 // ───────────────────────── Sin contraseña (polkit) ─────────────────────────
 
 const RULE_PATH: &str = "/etc/polkit-1/rules.d/49-fel-ad.rules";
+/// Marca legible por el usuario: la carpeta de reglas de polkit solo la puede leer root,
+/// así que sin esta marca la app no sabría si la regla está instalada.
+const MARK_PATH: &str = "/etc/fel-ad/sin-contrasena";
 
 pub fn nopass_installed() -> bool {
-    std::path::Path::new(RULE_PATH).exists()
+    std::path::Path::new(MARK_PATH).exists() || std::path::Path::new(RULE_PATH).exists()
 }
 
 /// Regla polkit: el usuario actual, en sesión local activa, puede encender/apagar
@@ -259,7 +289,7 @@ pub fn install_nopass() -> Result<(), String> {
         .join(", ");
     let rule = format!(
         r#"// Felpil Admin (fel-ad): encender/apagar estos servicios sin contraseña.
-// Para quitarlo: sudo rm {RULE_PATH}
+// Para quitarlo: sudo rm {RULE_PATH} {MARK_PATH}
 polkit.addRule(function(action, subject) {{
     if (action.id == "org.freedesktop.systemd1.manage-units" &&
         subject.user == "{user}" && subject.local && subject.active) {{
@@ -278,13 +308,15 @@ polkit.addRule(function(action, subject) {{
     let tmp = std::path::Path::new(&dir).join("fel-ad.rules");
     std::fs::write(&tmp, rule).map_err(|e| e.to_string())?;
     sys::as_root(&format!(
-        "install -m 644 -o root -g root '{}' {RULE_PATH}",
+        "install -m 644 -o root -g root '{}' {RULE_PATH} && install -D -m 644 /dev/null {MARK_PATH}",
         tmp.display()
     ))
 }
 
 pub fn remove_nopass() -> Result<(), String> {
-    sys::as_root(&format!("rm -f {RULE_PATH}"))
+    sys::as_root(&format!(
+        "rm -f {RULE_PATH} {MARK_PATH}; rmdir /etc/fel-ad 2>/dev/null; true"
+    ))
 }
 
 // ───────────────────────── Perfil de energía ─────────────────────────
@@ -343,5 +375,25 @@ mod tests {
         );
         let wait: Vec<Def> = d.into_iter().filter(|x| x.ctl == Ctl::WaitOnline).collect();
         assert!(wait.iter().flat_map(run_units).next().is_none());
+    }
+
+    #[test]
+    fn una_sola_contrasena() {
+        let all = ["docker.socket", "mysql.service", "apache2.service"];
+        // Sin la regla: nunca systemctl directo (abriría una ventana por unidad).
+        assert!(!direct_ok("stop", &all, false));
+        // Con la regla: directo solo si la cubre.
+        assert!(direct_ok("stop", &all, true));
+        assert!(!direct_ok("stop", &["otra.service"], true));
+        assert!(!direct_ok("enable", &all, true));
+        // Todo en una sola orden de root.
+        assert_eq!(
+            root_script("stop", &all),
+            "systemctl stop 'docker.socket' 'mysql.service' 'apache2.service'"
+        );
+        assert_eq!(
+            root_script("restart", &["a'b.service"]),
+            "systemctl restart 'ab.service'"
+        );
     }
 }

@@ -7,8 +7,9 @@ systemctl --user daemon-reload
 rm -f "$HOME/.local/bin/fel-ad" "$HOME/.local/bin/devcheck"
 rm -f "$HOME/.local/share/applications/fel-ad.desktop" "$HOME/.local/share/applications/devcheck.desktop"
 find "$HOME/.local/share/icons/hicolor" \( -name 'fel-ad.png' -o -name 'fel-ad.svg' -o -name 'devcheck.png' -o -name 'devcheck.svg' \) -delete 2>/dev/null
-if [[ -f /etc/polkit-1/rules.d/49-fel-ad.rules ]]; then
+# La carpeta de reglas solo la lee root: se mira la marca que deja la app.
+if [[ -f /etc/fel-ad/sin-contrasena || -f /etc/polkit-1/rules.d/49-fel-ad.rules ]]; then
   echo "Quitando la regla «sin contraseña» (pide tu contraseña)…"
-  pkexec rm -f /etc/polkit-1/rules.d/49-fel-ad.rules
+  pkexec /bin/sh -c 'rm -f /etc/polkit-1/rules.d/49-fel-ad.rules /etc/fel-ad/sin-contrasena; rmdir /etc/fel-ad 2>/dev/null; true'
 fi
 echo "✓ Desinstalado."
