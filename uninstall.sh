@@ -4,6 +4,8 @@ set -uo pipefail
 systemctl --user disable --now devcheck.service 2>/dev/null
 rm -f "$HOME/.config/systemd/user/devcheck.service"
 systemctl --user daemon-reload
+systemctl --user stop fel-ad-tablet-audio.service 2>/dev/null
+rm -f "$HOME/.config/fel-ad/tablet-audio" "$HOME/.config/fel-ad/tablet-sink"
 rm -f "$HOME/.local/bin/fel-ad" "$HOME/.local/bin/devcheck"
 rm -f "$HOME/.local/share/applications/fel-ad.desktop" "$HOME/.local/share/applications/devcheck.desktop"
 find "$HOME/.local/share/icons/hicolor" \( -name 'fel-ad.png' -o -name 'fel-ad.svg' -o -name 'devcheck.png' -o -name 'devcheck.svg' \) -delete 2>/dev/null

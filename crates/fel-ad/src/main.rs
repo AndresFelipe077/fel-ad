@@ -176,6 +176,11 @@ fn main() -> eframe::Result {
         scan_cli();
         return Ok(());
     }
+    // Uso interno: lo lanza la pestaña Tablet mientras Sunshine está en marcha.
+    if std::env::args().any(|a| a == "--tablet-audio") {
+        tablet::watch_audio();
+        return Ok(());
+    }
     if std::env::args().any(|a| a == "-h" || a == "--help") {
         println!(
             "fel-ad            abre Felpil Admin\nfel-ad --scan     resumen de solo lectura en la terminal"

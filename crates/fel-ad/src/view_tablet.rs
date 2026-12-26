@@ -124,8 +124,10 @@ impl App {
                             }
                         }
                     });
-                    if t.streaming {
-                        desc(ui, "Al cambiarlo, la tablet se desconecta un momento: vuelve a entrar a Desktop.");
+                    if t.audio_reconnect {
+                        desc(ui, "La primera vez que lo pases a la tablet tendrás que volver a entrar desde Moonlight. Después, el cambio es al instante.");
+                    } else {
+                        desc(ui, "Cambia al instante, sin desconectar la tablet.");
                     }
                 });
 

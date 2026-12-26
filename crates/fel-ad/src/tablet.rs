@@ -26,8 +26,10 @@ pub struct State {
     pub ip: Option<String>,
     /// Frecuencia del WiFi en MHz (None = por cable o sin WiFi).
     pub wifi_mhz: Option<u32>,
-    /// El sonido se queda en el PC.
+    /// El sonido suena en el PC (lo real si hay tablet conectada; si no, lo elegido).
     pub audio_pc: bool,
+    /// Para enviar el sonido hay que reconectar una vez (Sunshine arrancó sin audio).
+    pub audio_reconnect: bool,
     pub cosmic_settings: bool,
 }
 
@@ -234,13 +236,16 @@ fn running() -> bool {
 pub fn read() -> State {
     let ports = ports();
     let running = running();
+    let log = read_conf_file("sunshine.log");
+    let streaming = running && log_streaming(&log);
+    let audio_off = running && log_audio_off(&log);
     State {
         installed: sys::has("sunshine")
             && sys::run("systemctl", &["--user", "cat", UNIT]).is_some(),
         screen: virtual_port(&ports).map(|p| p.name),
         free_port: free_port(&ports).is_some(),
         running,
-        streaming: running && log_streaming(&read_conf_file("sunshine.log")),
+        streaming,
         devices: parse_devices(&read_conf_file("sunshine_state.json")),
         host: std::fs::read_to_string("/etc/hostname")
             .unwrap_or_default()
@@ -261,7 +266,12 @@ pub fn read() -> State {
             ],
         )
         .and_then(|o| parse_wifi(&o)),
-        audio_pc: conf_get(&read_conf_file("sunshine.conf"), "stream_audio") == Some("disabled"),
+        audio_pc: if streaming {
+            audio_off || !is_tablet_sink(&default_sink())
+        } else {
+            wants_pc()
+        },
+        audio_reconnect: audio_off,
         cosmic_settings: sys::has("cosmic-settings"),
     }
 }
@@ -346,27 +356,140 @@ fn restart_sunshine(port: Option<&str>) -> Result<Option<u32>, String> {
     }))
 }
 
-/// Si el sonido se quedó en la salida de Sunshine, lo devuelve a los parlantes.
-fn restore_audio() {
-    let cur = sys::run("pactl", &["get-default-sink"]).unwrap_or_default();
-    if !cur.trim().starts_with("sink-sunshine") {
-        return;
-    }
-    let sinks = sys::run("pactl", &["list", "short", "sinks"]).unwrap_or_default();
-    if let Some(s) = pick_sink(&sinks) {
-        let _ = sys::run("pactl", &["set-default-sink", s]);
+fn default_sink() -> String {
+    sys::run("pactl", &["get-default-sink"])
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+fn is_tablet_sink(name: &str) -> bool {
+    name.starts_with("sink-sunshine")
+}
+
+/// Preferencias propias: `audio` (pc | tablet) y `sink` (última salida real del PC).
+fn pref(name: &str) -> Option<String> {
+    let p = sys::home().join(".config/fel-ad").join(name);
+    Some(std::fs::read_to_string(p).ok()?.trim().to_string())
+}
+
+fn set_pref(name: &str, val: &str) -> Result<(), String> {
+    let dir = sys::home().join(".config/fel-ad");
+    std::fs::create_dir_all(&dir)
+        .and_then(|_| std::fs::write(dir.join(name), val))
+        .map_err(|e| format!("No pude guardar la preferencia: {e}"))
+}
+
+/// ¿Quiere el usuario el sonido en el PC? Si nunca eligió, según sunshine.conf.
+fn wants_pc() -> bool {
+    match pref("tablet-audio") {
+        Some(v) => v == "pc",
+        None => conf_get(&read_conf_file("sunshine.conf"), "stream_audio") == Some("disabled"),
     }
 }
 
-/// Primera salida real, con preferencia por la analógica.
-fn pick_sink(sinks: &str) -> Option<&str> {
+/// Recuerda los parlantes en uso para poder volver a ellos.
+fn remember_sink() {
+    let cur = default_sink();
+    if !cur.is_empty() && !is_tablet_sink(&cur) {
+        let _ = set_pref("tablet-sink", &cur);
+    }
+}
+
+/// Si el sonido está en la salida de Sunshine, lo devuelve a los parlantes.
+fn restore_audio() -> Result<(), String> {
+    if !is_tablet_sink(&default_sink()) {
+        return Ok(());
+    }
+    let sinks = sys::run("pactl", &["list", "short", "sinks"]).unwrap_or_default();
+    let s = pick_sink(&sinks, pref("tablet-sink").as_deref())
+        .ok_or("No encontré los parlantes del PC")?;
+    sys::run_ok("pactl", &["set-default-sink", s])
+}
+
+const WATCHER: &str = "fel-ad-tablet-audio.service";
+
+/// Lanza el vigilante de audio (`fel-ad --tablet-audio`) atado a Sunshine: termina con él.
+fn start_watcher() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // Si se actualizó la app estando abierta, Linux añade « (deleted)» a la ruta.
+    let exe = exe.to_string_lossy();
+    let exe = exe.trim_end_matches(" (deleted)");
+    let _ = sys::run("systemctl", &["--user", "stop", WATCHER]);
+    sys::run_ok(
+        "systemd-run",
+        &[
+            "--user",
+            "--quiet",
+            "--collect",
+            &format!("--unit={WATCHER}"),
+            &format!("--property=BindsTo={UNIT}"),
+            &format!("--property=After={UNIT}"),
+            exe,
+            "--tablet-audio",
+        ],
+    )
+}
+
+/// Vigilante: al conectar la tablet, Sunshine se lleva el sonido. Si el usuario lo quiere
+/// en el PC, lo devuelve al momento. Espera eventos de PipeWire, sin gastar CPU.
+pub fn watch_audio() {
+    use std::io::BufRead;
+    let fix = || {
+        if wants_pc() {
+            let _ = restore_audio();
+        }
+    };
+    loop {
+        let child = std::process::Command::new("pactl")
+            .arg("subscribe")
+            .env("LC_ALL", "C.UTF-8")
+            .stdout(std::process::Stdio::piped())
+            .spawn();
+        if let Ok(mut c) = child {
+            fix();
+            if let Some(out) = c.stdout.take() {
+                for l in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                    if l.contains(" on server") || l.contains("'new' on sink #") {
+                        fix();
+                    }
+                }
+            }
+            let _ = c.wait();
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+/// Sunshine arrancó sin audio (ajuste antiguo): hay que reiniciarlo para poder enviarlo.
+fn log_audio_off(log: &str) -> bool {
+    log.lines()
+        .any(|l| l.ends_with("config: 'stream_audio' = disabled"))
+}
+
+/// Salida de la que Sunshine está grabando: «Setting default sink to: [sink-sunshine-…]».
+fn log_sink(log: &str) -> Option<&str> {
+    log.lines().rev().find_map(|l| {
+        let s = l
+            .split_once("Setting default sink to: [")?
+            .1
+            .strip_suffix(']')?;
+        is_tablet_sink(s).then_some(s)
+    })
+}
+
+/// Salida del PC: la última usada si sigue ahí; si no, la analógica o la primera real.
+fn pick_sink<'a>(sinks: &'a str, last: Option<&str>) -> Option<&'a str> {
     let real = || {
         sinks
             .lines()
             .filter_map(|l| l.split_whitespace().nth(1))
-            .filter(|n| !n.starts_with("sink-sunshine"))
+            .filter(|n| !is_tablet_sink(n))
     };
-    real().find(|n| n.contains("analog")).or(real().next())
+    real()
+        .find(|n| Some(*n) == last)
+        .or_else(|| real().find(|n| n.contains("analog")))
+        .or_else(|| real().next())
 }
 
 /// Enciende todo: pantalla virtual, firewall y Sunshine enviando esa pantalla.
@@ -387,6 +510,10 @@ pub fn turn_on() -> Result<String, String> {
             p
         }
     };
+    // Sunshine envía audio siempre; dónde suena se decide con la salida de Linux.
+    remember_sink();
+    set_pref("tablet-audio", if wants_pc() { "pc" } else { "tablet" })?;
+    save_conf(&[("stream_audio", "enabled")])?;
     let n = restart_sunshine(Some(&port.name))?
         .ok_or("Sunshine no detectó la pantalla virtual. Apaga y vuelve a encender.")?
         .to_string();
@@ -394,6 +521,7 @@ pub fn turn_on() -> Result<String, String> {
         save_conf(&[("output_name", &n)])?;
         restart_sunshine(Some(&port.name))?;
     }
+    start_watcher()?;
     Ok("Listo: abre Moonlight en la tablet".into())
 }
 
@@ -404,25 +532,37 @@ pub fn turn_off() -> Result<String, String> {
         sys::as_root(&script_off(&p))?;
     }
     stop_sunshine()?;
-    restore_audio();
+    restore_audio()?;
     Ok("Pantalla de la tablet apagada".into())
 }
 
-/// Elige dónde suena el audio. Sunshine solo lo aplica al reiniciarse.
+/// Elige dónde suena el audio cambiando la salida de Linux: la conexión no se corta.
 pub fn set_audio(pc: bool) -> Result<String, String> {
-    save_conf(&[("stream_audio", if pc { "disabled" } else { "enabled" })])?;
-    if running() {
-        restart_sunshine(None)?;
-    }
+    remember_sink();
+    set_pref("tablet-audio", if pc { "pc" } else { "tablet" })?;
+    let on = running();
     if pc {
-        restore_audio();
+        if on {
+            start_watcher()?;
+        }
+        restore_audio()?;
+        return Ok("El sonido se queda en el PC".into());
     }
-    Ok(if pc {
-        "El sonido se queda en el PC"
-    } else {
-        "El sonido irá a la tablet"
+    let log = read_conf_file("sunshine.log");
+    if on && log_audio_off(&log) {
+        // Solo la primera vez, viniendo del ajuste antiguo.
+        save_conf(&[("stream_audio", "enabled")])?;
+        restart_sunshine(None)?;
+        start_watcher()?;
+        return Ok("Vuelve a entrar desde Moonlight (solo esta vez)".into());
     }
-    .into())
+    if on && log_streaming(&log) {
+        let sink = log_sink(&log).unwrap_or("sink-sunshine-stereo");
+        sys::run_ok("pactl", &["set-default-sink", sink])?;
+        return Ok("El sonido suena en la tablet".into());
+    }
+    save_conf(&[("stream_audio", "enabled")])?;
+    Ok("El sonido irá a la tablet al conectarla".into())
 }
 
 #[cfg(test)]
@@ -445,6 +585,15 @@ mod tests {
             "{LOG}\n[x]: Info: CLIENT DISCONNECTED"
         )));
         assert!(!log_streaming(""));
+        assert_eq!(log_sink(LOG), Some("sink-sunshine-stereo"));
+        assert_eq!(
+            log_sink("x: Setting default sink to: [alsa_output.a]"),
+            None
+        );
+        assert!(!log_audio_off(LOG));
+        assert!(log_audio_off(
+            "[x]: Info: config: 'stream_audio' = disabled"
+        ));
     }
 
     #[test]
@@ -480,8 +629,12 @@ mod tests {
     #[test]
     fn salidas_de_sonido() {
         let s = "57\talsa_output.pci.hdmi-stereo\tPipeWire\n58\talsa_output.pci.analog-stereo\tPipeWire\n1588\tsink-sunshine-stereo\tPipeWire";
-        assert_eq!(pick_sink(s), Some("alsa_output.pci.analog-stereo"));
-        assert_eq!(pick_sink("9\tsink-sunshine-stereo\tx"), None);
+        let hdmi = "alsa_output.pci.hdmi-stereo";
+        let analog = "alsa_output.pci.analog-stereo";
+        assert_eq!(pick_sink(s, None), Some(analog));
+        assert_eq!(pick_sink(s, Some(hdmi)), Some(hdmi));
+        assert_eq!(pick_sink(s, Some("desconectada")), Some(analog));
+        assert_eq!(pick_sink("9\tsink-sunshine-stereo\tx", None), None);
     }
 
     #[test]
