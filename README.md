@@ -25,6 +25,7 @@ Ligero, nativo (egui + OpenGL), sin Electron y con un diseño oscuro tipo macOS.
 | **Gráfica** | Aparece si tienes NVIDIA o AMD. Monitor en vivo (temperatura, uso, VRAM, consumo, reloj, ventilador) con historial de 2 min, **límite de potencia** (Silencioso / Equilibrado / Máximo, opcionalmente permanente), procesos que usan la gráfica con botón para **cerrar los tuyos**, y accesos al panel de NVIDIA y a CoolerControl. |
 | **Hardware** | Procesador (temperatura, uso, frecuencia, modo) con historial de 2 min, sensores de la placa base y ventiladores, y cada disco con su temperatura, velocidad de lectura/escritura y qué contiene. **Revisar salud** lee el autodiagnóstico SMART de todos los discos (vida útil usada, total escrito, horas encendido, sectores dañados) con una sola contraseña. |
 | **Docker** | Contenedores **agrupados por proyecto** (Docker Compose, Supabase CLI o sueltos), con RAM por grupo y por contenedor. Apaga o enciende **uno, un grupo o todos de golpe**. |
+| **Tablet** | Usa una tablet como **segunda pantalla por WiFi**, sin cables: un solo interruptor crea la pantalla virtual (1280x720), abre el firewall a tu red local y arranca Sunshine. Muestra si la tablet está conectada, los dispositivos emparejados, la IP y la banda WiFi, y deja elegir si el audio suena en el PC o en la tablet. |
 | **Limpieza** | Mide lo que se puede liberar y te deja elegir: APT, imágenes y caché de Docker, carpetas `target/` de Rust, cachés de navegador, Flatpak, uv/npm/pnpm, Gradle, registros del sistema… |
 
 Servicios que reconoce (solo muestra los que tengas instalados): Docker, Whisper STT (snap), MySQL, PostgreSQL, Apache, Nginx, Redis, TeamViewer, libvirt y la espera de red del arranque (`NetworkManager-wait-online`).
@@ -97,6 +98,7 @@ Ejemplos:
 - **Arreglar un fallo de inicio de sesión**: *Inicio → Salud del sistema →* «Desactivar». Para los programas de inicio automático crea `~/.config/autostart/<nombre>.desktop` con `Hidden=true`, que lo anula solo para tu usuario. **Para deshacerlo, borra ese archivo.**
 - **Revisar los discos**: *Hardware → Discos →* «Revisar salud». El resultado se guarda en `~/.cache/fel-ad/smart.json` y se sigue mostrando sin volver a pedir contraseña. Inicio te recuerda revisarlos si pasa más de un mes.
 - **Liberar VRAM**: *Gráfica → Qué está usando la gráfica →* «Cerrar» en el programa que quieras (pide confirmación; los procesos del escritorio no se pueden cerrar desde aquí).
+- **Usar la tablet como segunda pantalla**: *Tablet →* interruptor. Luego abre Moonlight en la tablet, toca tu PC y entra a Desktop. Necesita [Sunshine](https://github.com/LizardByte/Sunshine) en el PC y Moonlight en la tablet; la primera vez, pulsa «Emparejar una tablet» y escribe el número que muestre Moonlight. La pantalla virtual se apaga sola al reiniciar. Probado con NVIDIA (driver 580) en COSMIC.
 - **Liberar espacio**: *Limpieza →* marca lo que quieras → **Limpiar** → confirmar.
 
 #### Contraseñas
@@ -127,6 +129,7 @@ Si OBS está abierto, devcheck no abre la imagen de la cámara para no quitárse
 - **No sigue enlaces simbólicos** al borrar, y solo borra rutas fijas y conocidas.
 - **No toca kernels** ni paquetes instalados.
 - **No desactiva servicios del sistema** desde Salud del sistema: solo reintenta u oculta el aviso. Desactivar solo se ofrece para cosas de tu usuario, y es reversible.
+- **La pantalla de la tablet no toca el arranque**: solo usa un puerto de vídeo libre y desaparece al reiniciar o apagarla. Los puertos de Sunshine se abren en `ufw` únicamente para tu red local (las reglas se quedan al apagarla), y antes del primer cambio se guarda `~/.config/sunshine/sunshine.conf.bak`.
 - **SMART es solo lectura**: no lanza autotests ni cambia nada en el disco.
 - **No hace overclock** ni toca voltajes: el límite de potencia solo se mueve dentro del rango que permite el fabricante.
 - Solo deja cerrar procesos **tuyos** que no sean parte del escritorio, y con `SIGTERM` (el programa puede guardar y salir limpio).
@@ -149,6 +152,8 @@ fel-ad/
 │   │       ├── hw.rs        procesador, sensores, ventiladores, discos y SMART
 │   │       ├── health.rs    salud del sistema: avisos y arreglos
 │   │       ├── view_hw.rs   interfaz de Salud del sistema y Hardware
+│   │       ├── tablet.rs    tablet como segunda pantalla: pantalla virtual y Sunshine
+│   │       ├── view_tablet.rs  interfaz de Tablet
 │   │       ├── clean.rs     qué se puede limpiar, cómo se mide y cómo se limpia
 │   │       └── sys.rs       tamaños en disco, memoria, arranque, comandos
 │   └── devcheck/        prueba de dispositivos
@@ -159,6 +164,7 @@ fel-ad/
 │           ├── video.rs     V4L2: formatos, captura, fps, brillo
 │           └── ui.rs        ventana de resultados
 ├── assets/icons/        íconos: .svg + PNG en varios tamaños (render.py los regenera)
+├── assets/tablet/       perfil (EDID) del monitor virtual
 ├── packaging/           .desktop y servicio systemd (plantillas)
 ├── install.sh
 └── uninstall.sh

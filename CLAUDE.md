@@ -2,7 +2,7 @@
 
 Workspace de Rust con dos apps de escritorio para Linux (Pop!_OS 24.04 + COSMIC, Wayland):
 
-- `crates/fel-ad`: panel de administración (servicios, Docker, gráfica, hardware, salud, limpieza).
+- `crates/fel-ad`: panel de administración (servicios, Docker, gráfica, hardware, salud, tablet, limpieza).
 - `crates/devcheck`: prueba automática de micrófonos y cámaras al conectarlos (daemon de usuario).
 
 El README explica qué hace cada pestaña y cómo se instala. Este archivo recoge **cómo trabajar en el código**.
@@ -39,8 +39,8 @@ cargo test -p fel-ad --release -- --ignored capturas    # capturas a 400/720/160
 ### Arquitectura
 - **La interfaz nunca se bloquea.** Cualquier lectura del sistema (comandos, /sys, red) va en un hilo. El estado compartido es `Arc<Mutex<Model>>`: se lee **fuera** del lock y se toma el lock solo para escribir (ver `refresh()`).
 - La interfaz no ejecuta nada: pide cosas con `Act` y `App::act` las lanza en hilos. Al terminar, mensaje en `g.toast` y `ctx.request_repaint()`.
-- Las lecturas que solo hacen falta en una pestaña se hacen a menos frecuencia si no está visible (`gpu_visible`, `hw_visible`).
-- Un módulo de datos por tema (`services.rs`, `docker.rs`, `gpu.rs`, `hw.rs`, `health.rs`, `clean.rs`, `sys.rs`) y vistas grandes en su propio archivo (`view_hw.rs`). **No hagas crecer más `main.rs`**: las vistas nuevas van en `view_*.rs`.
+- Las lecturas que solo hacen falta en una pestaña se hacen a menos frecuencia si no está visible (`gpu_visible`, `hw_visible`, `tablet_visible`).
+- Un módulo de datos por tema (`services.rs`, `docker.rs`, `gpu.rs`, `hw.rs`, `health.rs`, `clean.rs`, `tablet.rs`, `sys.rs`) y vistas grandes en su propio archivo (`view_hw.rs`). **No hagas crecer más `main.rs`**: las vistas nuevas van en `view_*.rs`.
 - Todo lo que muestra la interfaz debería verse también en `fel-ad --scan` (sirve para comprobar datos reales sin ventana).
 
 ### Seguridad y sistema del usuario
@@ -48,7 +48,7 @@ cargo test -p fel-ad --release -- --ignored capturas    # capturas a 400/720/160
 - Nada destructivo por defecto: confirmación para cerrar procesos, nunca borrar volúmenes de Docker, no vaciar la caché de RAM, no tocar kernels ni paquetes, nada de overclock.
 - Desde «Salud del sistema» **no se desactivan servicios del sistema** (solo reintentar u ocultar aviso). Desactivar solo para cosas del usuario y siempre reversible (`Hidden=true` en `~/.config/autostart`).
 - Si Docker está en modo «bajo demanda» y apagado, **no llames a `docker`** (lo despertaría): consulta `docker::daemon_active()` antes.
-- **No pruebes acciones que cambian el sistema real** (limpiar, apagar servicios, límite de potencia, cerrar procesos, SMART con contraseña) sin que el usuario lo pida. Prueba con `--scan`, con pruebas unitarias o con datos de ejemplo, y dile qué no pudiste probar.
+- **No pruebes acciones que cambian el sistema real** (limpiar, apagar servicios, límite de potencia, cerrar procesos, pantalla de la tablet, SMART con contraseña) sin que el usuario lo pida. Prueba con `--scan`, con pruebas unitarias o con datos de ejemplo, y dile qué no pudiste probar.
 - Al cambiar archivos del usuario fuera del repo, guarda antes una copia `.bak` y díselo.
 
 ### Calidad

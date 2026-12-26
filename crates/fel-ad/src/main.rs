@@ -8,7 +8,9 @@ mod health;
 mod hw;
 mod services;
 mod sys;
+mod tablet;
 mod view_hw;
+mod view_tablet;
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, RichText, Sense,
@@ -43,6 +45,7 @@ enum Tab {
     Docker,
     Grafica,
     Hardware,
+    Tablet,
     Limpieza,
 }
 
@@ -101,6 +104,9 @@ struct Model {
     cpu_hist: std::collections::VecDeque<(f32, f32)>,
     smart: Option<hw::SmartCache>,
     smart_busy: bool,
+    /// Tablet como segunda pantalla (None = aún leyendo).
+    tablet: Option<tablet::State>,
+    tablet_busy: bool,
 }
 
 #[derive(Default)]
@@ -143,6 +149,10 @@ enum Act {
     Open(&'static str, &'static [&'static str]),
     HealthFix(String, health::Fix),
     SmartCheck,
+    /// Encender/apagar la tablet como segunda pantalla.
+    Tablet(bool),
+    /// Dónde suena el audio: true = PC, false = tablet.
+    TabletAudio(bool),
 }
 
 struct App {
@@ -153,6 +163,7 @@ struct App {
     kill_confirm: Option<u32>,
     gpu_visible: Arc<std::sync::atomic::AtomicBool>,
     hw_visible: Arc<std::sync::atomic::AtomicBool>,
+    tablet_visible: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn main() -> eframe::Result {
@@ -418,6 +429,8 @@ impl App {
             cpu_hist: Default::default(),
             smart: hw::smart_cached(),
             smart_busy: false,
+            tablet: None,
+            tablet_busy: false,
         };
         let app = App {
             m: Arc::new(Mutex::new(m)),
@@ -427,6 +440,7 @@ impl App {
             kill_confirm: None,
             gpu_visible: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             hw_visible: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            tablet_visible: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         app.scan_all(ctx);
         // Hilo de hardware: sensores cada 2 s (lectura de /sys, muy barata).
@@ -446,6 +460,20 @@ impl App {
                     g.hw = Some(snap);
                 }
                 if vis.load(std::sync::atomic::Ordering::Relaxed) {
+                    c.request_repaint();
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        });
+        // Hilo de la tablet: una lectura al abrir y luego solo con la pestaña a la vista.
+        let (m, c, vis) = (app.m.clone(), ctx.clone(), app.tablet_visible.clone());
+        std::thread::spawn(move || {
+            let mut first = true;
+            loop {
+                if first || vis.load(std::sync::atomic::Ordering::Relaxed) {
+                    first = false;
+                    let t = tablet::read();
+                    m.lock().unwrap().tablet = Some(t);
                     c.request_repaint();
                 }
                 std::thread::sleep(Duration::from_secs(2));
@@ -823,6 +851,32 @@ impl App {
                     ctx2.request_repaint();
                 });
             }
+            Act::Tablet(_) | Act::TabletAudio(_) => {
+                {
+                    let mut g = m.lock().unwrap();
+                    if g.tablet_busy {
+                        return;
+                    }
+                    g.tablet_busy = true;
+                }
+                std::thread::spawn(move || {
+                    let res = match a {
+                        Act::Tablet(true) => tablet::turn_on(),
+                        Act::Tablet(false) => tablet::turn_off(),
+                        Act::TabletAudio(pc) => tablet::set_audio(pc),
+                        _ => return,
+                    };
+                    let t = tablet::read();
+                    let mut g = m.lock().unwrap();
+                    g.tablet = Some(t);
+                    g.tablet_busy = false;
+                    g.toast = Some(match res {
+                        Ok(msg) => (msg, GREEN, Instant::now()),
+                        Err(e) => (e, RED, Instant::now()),
+                    });
+                    ctx2.request_repaint();
+                });
+            }
             Act::SmartCheck => {
                 m.lock().unwrap().smart_busy = true;
                 std::thread::spawn(move || {
@@ -998,6 +1052,10 @@ impl App {
                         self.tab == Tab::Hardware,
                         std::sync::atomic::Ordering::Relaxed,
                     );
+                    self.tablet_visible.store(
+                        self.tab == Tab::Tablet,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                     ui.add_space(10.0);
                     match self.tab {
                         Tab::Inicio => self.view_home(ui, &mut acts),
@@ -1005,6 +1063,7 @@ impl App {
                         Tab::Docker => self.view_docker(ui, &mut acts),
                         Tab::Grafica => self.view_gpu(ui, &mut acts),
                         Tab::Hardware => self.view_hw(ui, &mut acts),
+                        Tab::Tablet => self.view_tablet(ui, &mut acts),
                         Tab::Limpieza => self.view_clean(ui, &mut acts),
                     }
                 });
@@ -1030,6 +1089,7 @@ impl App {
             tabs.push((Tab::Grafica, "Gráfica", "GPU"));
         }
         tabs.push((Tab::Hardware, "Hardware", "HW"));
+        tabs.push((Tab::Tablet, "Tablet", "Tablet"));
         tabs.push((Tab::Limpieza, "Limpieza", "Limpiar"));
 
         let h = 34.0;
@@ -1917,6 +1977,19 @@ fn scan_cli() {
             );
         }
     }
+    let t = tablet::read();
+    if t.installed {
+        println!("== Tablet (segunda pantalla) ==");
+        println!(
+            "pantalla={}  sunshine={}  conectada={}  audio={}  wifi={}  emparejados: {}",
+            t.screen.as_deref().unwrap_or("apagada"),
+            t.running,
+            t.streaming,
+            if t.audio_pc { "PC" } else { "tablet" },
+            t.wifi_mhz.map_or("no".into(), |f| format!("{f} MHz")),
+            t.devices.join(", ")
+        );
+    }
     if let Some(v) = gpu::detect()
         && let Some(i) = gpu::read(v)
     {
@@ -2355,9 +2428,26 @@ mod tests {
     /// Renderiza cada pestaña a varios anchos en target/capturas/*.png para revisar el
     /// diseño responsive. Lee el sistema real (solo lectura) y usa la GPU:
     ///     cargo test -p fel-ad --release -- --ignored capturas
+    /// Una prueba por ancho: corren en paralelo.
     #[test]
     #[ignore]
-    fn capturas() {
+    fn capturas_400() {
+        capturas(400.0, 860.0);
+    }
+
+    #[test]
+    #[ignore]
+    fn capturas_720() {
+        capturas(720.0, 860.0);
+    }
+
+    #[test]
+    #[ignore]
+    fn capturas_1600() {
+        capturas(1600.0, 900.0);
+    }
+
+    fn capturas(w: f32, h: f32) {
         let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/capturas");
         std::fs::create_dir_all(&out).unwrap();
         let tabs = [
@@ -2366,31 +2456,30 @@ mod tests {
             (Tab::Docker, "docker"),
             (Tab::Grafica, "grafica"),
             (Tab::Hardware, "hardware"),
+            (Tab::Tablet, "tablet"),
             (Tab::Limpieza, "limpieza"),
         ];
-        for (w, h) in [(400.0, 860.0), (720.0, 860.0), (1600.0, 900.0)] {
-            for (tab, name) in tabs {
-                let mut app: Option<App> = None;
-                let mut harness = Harness::builder()
-                    .with_size(egui::vec2(w, h))
-                    .wgpu()
-                    .build_ui(|ui| {
-                        let app = app.get_or_insert_with(|| {
-                            let mut a = App::new(ui.ctx());
-                            a.tab = tab;
-                            a
-                        });
-                        app.draw(ui);
+        for (tab, name) in tabs {
+            let mut app: Option<App> = None;
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(w, h))
+                .wgpu()
+                .build_ui(|ui| {
+                    let app = app.get_or_insert_with(|| {
+                        let mut a = App::new(ui.ctx());
+                        a.tab = tab;
+                        a
                     });
-                // Dar tiempo a los hilos de fondo para leer servicios, Docker y GPU.
-                for _ in 0..45 {
-                    harness.step();
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                let img = harness.render().expect("render");
-                img.save(out.join(format!("{name}-{}.png", w as u32)))
-                    .unwrap();
+                    app.draw(ui);
+                });
+            // Dar tiempo a los hilos de fondo para leer servicios, Docker y GPU.
+            for _ in 0..45 {
+                harness.step();
+                std::thread::sleep(Duration::from_millis(100));
             }
+            let img = harness.render().expect("render");
+            img.save(out.join(format!("{name}-{}.png", w as u32)))
+                .unwrap();
         }
     }
 }

@@ -16,7 +16,7 @@ No se puede hacer una captura de la ventana real (el portal de capturas de COSMI
    ```
    Si falta alguno, cámbialo por uno que exista (🎤 ✔ ✖ ⚠ 🗑 🐳 ↻ funcionan) o dibújalo con el `painter` (ver `chevron()` en `main.rs`). El texto que no dibuja egui (p. ej. `notify-send`) se marca con un comentario `// glifos-ok` en la misma línea.
 
-2. **Capturas** (unos 90 s; cada pestaña espera 4,5 s a que los hilos lean datos):
+2. **Capturas** (unos 35 s más la compilación, los tres anchos en paralelo; cada pestaña espera 4,5 s a que los hilos lean datos):
    ```bash
    cargo test -p fel-ad --release -- --ignored capturas
    .claude/skills/verificar-ui/hoja.sh
